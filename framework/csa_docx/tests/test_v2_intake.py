@@ -96,6 +96,50 @@ def test_apply_batch_inserts_rows_refreshes_graph_and_marks_files(repo):
     assert repo.intake.pending() == []
 
 
+def test_apply_batch_retries_empty_structured_source_without_filename_rule(repo):
+    rel = "Discovery/any-application_capture_20260706T225455Z/status.txt"
+    text = ("Last Successful Sync Time: 7/07/2026 8:40:49 AM\n"
+            "Source: ROTPRDSRV122.internal.qr.com.au\n"
+            "Peer: ROTPRDSRV122.internal.qr.com.au\n"
+            "State: Active\n")
+    with repo.tx():
+        repo.con.execute("INSERT INTO indexed_file (rel_path, sha256, size) VALUES (?, 'x', ?)",
+                         (rel, len(text)))
+        repo.con.execute("INSERT INTO indexed_chunk (rel_path, heading, text) VALUES (?, 'time', ?)",
+                         (rel, text))
+    rid = _start(repo, [rel])
+    out = [{"rel_path": rel, "rows": [], "graph_items": []}]
+    summary = v2_intake.apply_batch(rid, out, repo=repo)
+    assert summary["files_ok"] == 0
+    assert summary["files_failed"] == 1
+    assert "structured key/value observations" in summary["errors"][rel]
+    assert repo.con.execute("SELECT status, rows_added FROM intake_file WHERE rel_path=?", (rel,)).fetchone() == ("failed", 0)
+
+
+def test_apply_batch_allows_empty_non_evidence_file(repo):
+    rel = "logs/empty.log"
+    with repo.tx():
+        repo.con.execute("INSERT INTO indexed_file (rel_path, sha256, size) VALUES (?, 'x', 1)", (rel,))
+        repo.con.execute("INSERT INTO indexed_chunk (rel_path, heading, text) VALUES (?, 'log', 'no assessment fact')", (rel,))
+    rid = _start(repo, [rel])
+    summary = v2_intake.apply_batch(rid, [{"rel_path": rel, "rows": [], "graph_items": []}], repo=repo)
+    assert (summary["files_ok"], summary["files_failed"], summary["rows_added"]) == (1, 0, 0)
+
+
+def test_apply_batch_retries_empty_tabular_source(repo):
+    rel = "captures/asset-inventory.csv"
+    text = "Host Name,IP Address,Role\nAPP1,10.0.0.1,Application server\n"
+    with repo.tx():
+        repo.con.execute("INSERT INTO indexed_file (rel_path, sha256, size) VALUES (?, 'x', ?)",
+                         (rel, len(text)))
+        repo.con.execute("INSERT INTO indexed_chunk (rel_path, heading, text) VALUES (?, 'table', ?)",
+                         (rel, text))
+    rid = _start(repo, [rel])
+    summary = v2_intake.apply_batch(rid, [{"rel_path": rel, "rows": [], "graph_items": []}], repo=repo)
+    assert summary["files_failed"] == 1
+    assert "tabular observations" in summary["errors"][rel]
+
+
 def test_apply_batch_rejects_row_whose_quote_is_not_in_source(repo):
     rid = _start(repo, [SRC_A])
     out = [{"rel_path": SRC_A, "rows": [_row("SRV1 runs Linux.", excerpt="SRV1 runs Linux")], "graph_items": []}]

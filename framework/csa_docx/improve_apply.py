@@ -38,9 +38,17 @@ def _rating_input(work, key, document, context):
     card = _json(card_path) or {}
     questions = [q for q in card.get("questions", []) if q.get("id")]
     section = improve_context.extract_section(document, context["section_key"], context.get("heading"))
-    text = "Rate the applied DOCX subsection below against the listed card questions. The subsection is rendered document content; it has no answer-sheet Facts fields.\n"
+    text = ("Rate the applied DOCX subsection below against the listed card questions. "
+            "Score the rendered DOCX prose and structure, while using the answer-sheet traceability section "
+            "to verify evidence coverage. Evidence IDs are intentionally not printed in DOCX prose and must "
+            "not be recommended as a document-text edit.\n")
     text += json.dumps(questions, ensure_ascii=False) + "\n\n"
     text += "\n".join(block["text"] for block in section["blocks"])
+    answer_sheet = work / "cards" / f"{key}.answer.md"
+    if answer_sheet.is_file():
+        text += ("\n\n--- ANSWER-SHEET TRACEABILITY (metadata, not DOCX prose) ---\n"
+                 + answer_sheet.read_text(encoding="utf-8", errors="replace")
+                 + "\n--- END ANSWER-SHEET TRACEABILITY ---")
     return text, [q["id"] for q in questions]
 
 

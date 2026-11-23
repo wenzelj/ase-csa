@@ -626,7 +626,7 @@ def lookup_gap(workspace: Path, dr_id: str, text: str, *, exclude: tuple[str, ..
     """Search the matrix, then the index; index hits become leads, never evidence."""
     from csa_docx import v2_access
     if v2_access.active_db() is not None:
-        raise RuntimeError("v2 gap lead storage is unavailable; old csa-work was not used")
+        return _lookup_gap_v2(workspace, dr_id, text, exclude=exclude)
     workspace = Path(workspace)
     original_text = text
     kind, owners = classify_gap(original_text), owners_in(original_text)
@@ -682,6 +682,57 @@ def lookup_gap(workspace: Path, dr_id: str, text: str, *, exclude: tuple[str, ..
             "lead_ids": lead_ids, "evidence_ids": answer_ids, "matrix": answer_ids, "index": lead_ids,
             "related": related, "kind": kind, "owners": owners, "ask": needs_person(original_text, kind), "queries": ran, "searched": scope,
             "notes": index_notes,
+            "coverage": {"matrix": matrix_state, "index_complete": index_complete,
+                         "index_failures": index_failures, "incomplete_reasons": incomplete_reasons,
+                         "notes": index_notes}}
+
+
+def _lookup_gap_v2(workspace: Path, dr_id: str, original_text: str, *, exclude: tuple[str, ...] = ()) -> dict:
+    """V2-native gap search used by Improve.
+
+    V2 deliberately has no legacy ``leads.jsonl`` writer.  The evidence store
+    remains authoritative: verified matrix matches are returned as usable IDs,
+    while indexed source hits are returned as candidates for source settlement.
+    This gives Improve the same search behaviour without writing to
+    ``csa-work`` or promoting an index hit to evidence.
+    """
+    kind, owners = classify_gap(original_text), owners_in(original_text)
+    matrix_state, answer_ids, related = _matrix_stage(workspace, dr_id, original_text)
+    text = strip_confirmers(original_text) or original_text
+    vocab, area = section_vocabulary(dr_id)
+    held = host_related(workspace, text, area, set(answer_ids))
+    related = list(dict.fromkeys([*held, *related]))[:_MAX_CANDIDATES]
+    hits, ran, index_status = (([], [], IndexStatus(True, [])) if matrix_state == "ANSWERED"
+                               else _index_stage(workspace, text, exclude, kind, vocab, dr_id))
+    index_complete = bool(index_status)
+    index_failures = index_status.failures if isinstance(index_status, IndexStatus) else []
+    index_notes = list(index_status.notes if isinstance(index_status, IndexStatus) else [])
+    missing_entities = [e for e in hosts_in(text) + ips_in(text)
+                        if not any(e.lower() in str(h.get("evidence_excerpt", "")).lower() for h in hits)
+                        and not any(e.lower() in _claim_for_id(workspace, eid).lower()
+                                    for eid in [*answer_ids, *related])]
+    if missing_entities:
+        index_notes.append("no relevant indexed hit matched: " + ", ".join(missing_entities))
+    incomplete_reasons = list(index_failures)
+    if incomplete_reasons:
+        verdict = "INCOMPLETE"
+    elif matrix_state == "ANSWERED" and answer_ids:
+        verdict = "ANSWERED"
+    elif hits:
+        verdict = "CANDIDATES"
+    else:
+        verdict = "NOT_FOUND"
+    if hits:
+        index_notes.append("indexed source hits remain candidates until source-checked VERIFIED evidence is recorded")
+    scope = ("V2 evidence store" + (" (no exact resolution record)" if not answer_ids else "")
+             + "; V2 discovery index" + (" (incomplete)" if not index_complete else ""))
+    if incomplete_reasons:
+        scope += "; incomplete coverage (" + "; ".join(incomplete_reasons) + ")"
+    return {"verdict": verdict, "answer_evidence_ids": answer_ids, "related_evidence_ids": related,
+            "lead_ids": [], "evidence_ids": answer_ids, "matrix": answer_ids, "index": [],
+            "related": related, "kind": kind, "owners": owners, "ask": needs_person(original_text, kind),
+            "queries": ran, "searched": scope, "notes": index_notes,
+            "candidate_sources": hits,
             "coverage": {"matrix": matrix_state, "index_complete": index_complete,
                          "index_failures": index_failures, "incomplete_reasons": incomplete_reasons,
                          "notes": index_notes}}

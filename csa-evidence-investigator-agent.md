@@ -99,6 +99,21 @@ Every file in the payload needs one object. An empty `rows` list is valid when t
 
 When only `FILE` and `FILE_REPORT` are supplied, the caller is using the legacy v1 single-file contract. Follow the legacy file/checkpoint instructions for that call only; never mix that contract into a call that supplies `BATCH`.
 
+For a legacy intake append, prepare and review the proposed rows with the
+framework command's `--dry-run` option before committing them. The dry run is
+advisory only; it does not replace the source-quote and evidence validation
+rules above.
+
+The legacy graph helper is referred to as `graph_store.py append-node` in
+older runbooks. Do not use that command for a V2 batch; the V2 validator owns
+graph writes and rebuilds relationships transactionally.
+
+Legacy per-file intake reports may use the `.evidence.md` sidecar; V2 batch
+reports are written to the JSON path supplied by `BATCH_OUTPUT` instead.
+
+A blank or omitted value is absence of observation, not evidence that the
+value is false.
+
 ## Settlement mode (MODE=SETTLE)
 
 `csa resolve-gaps` runs this mode after `csa gap-check`, with `GAP_CHECK` naming

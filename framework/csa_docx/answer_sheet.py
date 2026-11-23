@@ -199,9 +199,6 @@ _PROCESS_WORDING = re.compile(
 _NUMWORDS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
              "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
 _NUM = re.compile(r"\b(\d{1,3}|" + "|".join(_NUMWORDS) + r")\b(?!\.\d)", re.IGNORECASE)
-_HOSTNAME = re.compile(r"\b[A-Z]{3}PRD[A-Z]{3}\d{3}\b")
-
-
 def _n(tok: str) -> int:
     return int(tok) if tok.isdigit() else _NUMWORDS[tok.lower()]
 
@@ -806,6 +803,76 @@ def register_host_checks(sheet: dict[str, dict], card: dict) -> list[dict]:
                     out.append(_f("ERROR", "REGISTER_HOST_WRONG", q["id"],
                                   f"row \"{row[0][:60]}\", column {col}: {', '.join(wrong)} not in the captures for this name "
                                   f"(the captures give: {', '.join(sorted(allowed)) or 'none'})"))
+    return out
+
+
+def _register_hosts_in_cell(cell: str, register: dict) -> set[str]:
+    """Return host names present in a card register, without naming rules."""
+    known = {str(h).upper() for g in (register or {}).get("groups", [])
+             for h in g.get("hosts", []) if h}
+    known |= {str(u.get("host")).upper() for u in (register or {}).get("uncaptured", [])
+              if u.get("host")}
+    text = str(cell or "").upper()
+    return {h for h in known if re.search(r"(?<![A-Z0-9_-])" + re.escape(h) + r"(?![A-Z0-9_-])", text)}
+
+
+def host_register_parity_checks(sheet: dict[str, dict], card: dict) -> list[dict]:
+    """Check a host-first answer table against the card's scoped host register.
+
+    The card supplies host identities and the table supplies its own columns;
+    this remains generic across applications and hostname schemes.
+    """
+    reg = card.get("host_register") or {}
+    expected = {str(h).upper() for g in reg.get("groups", []) for h in g.get("hosts", []) if h}
+    if not expected:
+        return []
+    out: list[dict] = []
+    for q in card.get("questions", []):
+        if q.get("kind") != "register":
+            continue
+        cols = [str(c) for c in (q.get("columns") or [])]
+        if not cols or not re.search(r"host", cols[0], re.I):
+            continue
+        b = sheet.get(q["id"]) or {}
+        rows = (b.get("rows") or [])[1:]
+        seen = set().union(*(_register_hosts_in_cell(r[0] if r else "", reg) for r in rows)) if rows else set()
+        missing = sorted(expected - seen)
+        if missing:
+            out.append(_f("ERROR", "HOST_REGISTER_INCOMPLETE", q["id"],
+                          "the host register omits card-scoped hosts: " + ", ".join(missing)))
+        for idx, label in enumerate(cols[1:], start=1):
+            if not re.search(r"(?:site|location|environment|role|type)", label, re.I):
+                continue
+            empty = sorted({h for r in rows if idx >= len(r) or not str(r[idx]).strip()
+                            for h in _register_hosts_in_cell(r[0] if r else "", reg)})
+            if empty:
+                out.append(_f("ERROR", "HOST_REGISTER_FIELD_MISSING", q["id"],
+                              f"{label} is empty for: {', '.join(empty)}"))
+    return out
+
+
+_BROKEN_CITATION = re.compile(r"\(\s*(?:through|to)\s*\)|\b(?:through|to)\s*\)", re.I)
+_NEGATIVE_DEPENDENCY = re.compile(r"\b(?:no|not\s+any|none)\b[^.]{0,100}\b(?:dependenc|connection|flow|interface|external)\w*\b", re.I)
+_POSITIVE_DEPENDENCY = re.compile(r"\b(?:connection|flow|interface|dependenc|external)\w*\b", re.I)
+
+
+def evidence_consistency_checks(sheet: dict[str, dict], card: dict) -> list[dict]:
+    """Flag broken citation fragments and broad negative claims contradicted by evidence."""
+    out: list[dict] = []
+    for qid, block in sheet.items():
+        positive = [row.get("id", "") for row in (card.get("evidence", {}).get(qid, {}).get("rows", []))
+                    if row.get("status") == "VERIFIED" and _POSITIVE_DEPENDENCY.search(row.get("claim") or "")]
+        texts = [block.get("summary") or "", block.get("story") or "", block.get("text") or ""]
+        texts += [f.get("text") or "" for f in block.get("facts", [])]
+        texts += [" | ".join(r) for r in block.get("rows", [])[1:]]
+        for value in texts:
+            if _BROKEN_CITATION.search(value):
+                out.append(_f("ERROR", "MALFORMED_CITATION", qid,
+                              "the answer contains an incomplete evidence range; remove it or restore both evidence IDs"))
+            if positive and _NEGATIVE_DEPENDENCY.search(value):
+                out.append(_f("WARN", "NEGATIVE_CLAIM_CONTRADICTED", qid,
+                              "the answer makes a broad dependency/connection absence claim while verified evidence "
+                              f"contains related rows ({', '.join(positive[:5])}); qualify the scope"))
     return out
 
 
@@ -2800,13 +2867,13 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
                 role_of = {h: g["role"] for g in reg["groups"] for h in g["hosts"]}
                 listed: dict[str, list[int]] = {}
                 for n, r in enumerate(data):
-                    for h in _HOSTNAME.findall(r[0]):
+                    for h in _register_hosts_in_cell(r[0], reg):
                         listed.setdefault(role_of.get(h, h), []).append(n)
                 split = sorted(role for role, ns in listed.items() if len(set(ns)) > 1 and role in {g["role"] for g in reg["groups"]})
                 if split:
                     findings.append(_f("ERROR", "HOSTS_NOT_GROUPED", qid,
                                        f"one row per role group: these roles are spread over several rows: {', '.join(split)}"))
-                seen = {h for r in data for h in _HOSTNAME.findall(r[0])}
+                seen = {h for r in data for h in _register_hosts_in_cell(r[0], reg)}
                 missing = sorted(set(role_of) - seen)
                 if missing:
                     findings.append(_f("ERROR", "HOSTS_MISSING", qid,
@@ -2836,6 +2903,8 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
     findings += text_length_checks(sheet, card)
     findings += register_completeness_checks(sheet, card)
     findings += register_host_checks(sheet, card)
+    findings += host_register_parity_checks(sheet, card)
+    findings += evidence_consistency_checks(sheet, card)
     findings += absence_checks(sheet, card)
     findings += direction_checks(sheet, card)
     findings += glossary_checks(sheet, card)

@@ -79,6 +79,22 @@ def test_keep_edit_does_not_allow_replacement_text():
     assert "B1: keep edits cannot contain after text" in errors
 
 
+def test_keep_edit_with_identical_echoed_text_is_canonicalised():
+    payload = valid_payload(edits=[{
+        "block_id": "B1", "operation": "keep", "before": "Existing text",
+        "after": "Existing text", "reason": "Rating remains supported", "evidence_ids": [],
+    }])
+    proposal = ImprovementProposal.from_dict(payload)
+    assert proposal.edits[0].after == ""
+    assert validate_proposal(payload) == ()
+
+
+def test_structured_remaining_question_is_normalised():
+    payload = valid_payload(remaining_questions=[{"id": "rating:B1.1", "reason": "No verified owner."}])
+    proposal = ImprovementProposal.from_dict(payload)
+    assert proposal.remaining_questions == ("rating:B1.1: No verified owner.",)
+
+
 def test_missing_required_fields_are_reported_without_raising_from_validator():
     assert validate_proposal({}) == ("status is required",)
     with pytest.raises(ContractError):

@@ -156,6 +156,7 @@ def section(agents_dir: Path, project: dict[str, str], key: str) -> dict[str, An
         "open_questions": (context or {}).get("open_questions", []),
         "reader_review": (context or {}).get("reader_review", ""),
         "rating_summary": (context or {}).get("rating_summary", {}),
+        "rating_recommendations": (context or {}).get("rating_recommendations", []),
         "rating_findings": (context or {}).get("rating_findings", []),
         "improvement_findings": (context or {}).get("improvement_findings", []),
         "gap_searches": ((context or {}).get("subsection_data") or {}).get("gap_searches", []),

@@ -28,7 +28,10 @@ import json
 
 VERSION = "v2-subsection-contract-v1"
 MAX_BYTES = 12000
-SPECIALISED_KEYS = ()
+# Topic keys are framework concepts, not application identities.  A
+# specialised contract is therefore safe when it describes a shared CSA
+# question and its evidence semantics rather than a project's data.
+SPECIALISED_KEYS = ("GEN",)
 
 VALID_VIEWS = ("owned", "application", "global")
 VALID_RELATIONSHIP_KINDS = ("flow", "runs", "service")
@@ -85,7 +88,32 @@ def specialisation_for(subsection_key: str) -> dict | None:
 
 # Populated by _register() below; kept as a module global so specialised
 # contracts can be added without changing this signature.
-_SPECIALISED: dict[str, dict] = {}
+_SPECIALISED: dict[str, dict] = {
+    "GEN": {
+        "answer": {
+            "required_facts": (
+                "the scoped assets, roles and recorded locations represented by the inventory",
+                "observed dependencies or connections, where the evidence records them",
+                "which inventory, dependency or enabling-system fields are not maintained or understood",
+            ),
+            "obligations": (
+                "separate observed connections from the absence of a maintained or consolidated register",
+                "do not treat an asset inventory as a runtime dependency unless the evidence states that relationship",
+                "write a QUESTION: line for each required fact the evidence does not answer",
+            ),
+        },
+        "content": {
+            "prohibited": (
+                "evidence IDs that are not on the card or added by this run",
+                "hosts, addresses, zones, roles or counts the cited evidence does not state",
+                "another application's facts presented as this application's facts",
+                "an inferred host identity not recorded by the host register",
+                "NOT_FOUND evidence presented as found",
+                "a broad statement that no connections or dependencies exist when verified evidence records related connections",
+            ),
+        },
+    },
+}
 
 
 def options_schema() -> dict:

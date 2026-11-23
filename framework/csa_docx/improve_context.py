@@ -145,8 +145,14 @@ def extract_gap_questions(answer_text: str, *, limit: int = 8) -> list[str]:
 
 
 def extract_improvement_searches(answer_text: str, reader_review: str = "", rating_summary: dict[str, Any] | None = None,
-                                 *, limit: int = 8) -> list[str]:
-    """Build bounded searches from explicit gaps plus review/rating diagnostics."""
+                                 *, limit: int = 8, rating_limit: int | None = None) -> list[str]:
+    """Build bounded searches from explicit gaps plus review/rating diagnostics.
+
+    Ordinary answer/reviewer gaps remain capped by ``limit``.  Rating advice is
+    a checklist for the current Improve run, so it has its own budget; otherwise
+    a long answer or review could consume the shared cap and prevent evidence
+    lookup for later rating recommendations.
+    """
     requests = extract_gap_questions(answer_text)
     seen = {q.casefold() for q in requests}
     active = False
@@ -159,13 +165,45 @@ def extract_improvement_searches(answer_text: str, reader_review: str = "", rati
             if text and text.casefold() not in seen:
                 requests.append(f"Verify this answer issue: {text}")
                 seen.add(text.casefold())
+    rating_requests: list[str] = []
     for block, tips in ((rating_summary or {}).get("improve") or {}).items():
         for tip in tips:
             text = " ".join(str(tip).split())
             if text and text.casefold() not in seen:
-                requests.append(f"Check evidence for {block}: {text}")
+                rating_requests.append(f"Check evidence for {block}: {text}")
                 seen.add(text.casefold())
-    return requests[:limit]
+    if rating_limit is None:
+        rating_limit = 24
+    return requests[:limit] + rating_requests[:max(0, rating_limit)]
+
+
+def rating_recommendations(rating_summary: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Return stable IDs for every recommendation in the latest rating.
+
+    Improve used to expose rating advice only as free-form prose.  That made
+    it possible for a model to acknowledge a rating while silently omitting
+    most of its actionable recommendations.  Stable IDs let the proposal
+    contract require an explicit edit or an explicit unresolved question for
+    every recommendation without making the rule application-specific.
+    """
+    result: list[dict[str, str]] = []
+    for block, tips in ((rating_summary or {}).get("improve") or {}).items():
+        for index, tip in enumerate(tips, 1):
+            text = " ".join(str(tip).split())
+            if text:
+                evidence_ids = re.findall(r"\bE-[A-Za-z0-9._-]+\b", text)
+                quoted = re.findall(r"['\"]([^'\"]{3,})['\"]", text)
+                # Rating advice that names evidence or requests a bounded
+                # textual/table correction must result in a real edit. Advice
+                # asking who can confirm an unknown fact may remain open.
+                action = re.search(r"\b(change|replace|add|cite|support|split|correct|remove)\b", text, re.I)
+                result.append({
+                    "id": f"rating:{block}.{index}", "block": str(block), "text": text,
+                    "evidence_ids": ",".join(dict.fromkeys(evidence_ids)),
+                    "quoted_text": " || ".join(quoted),
+                    "must_edit": "true" if evidence_ids or action else "false",
+                })
+    return result
 
 
 def build_context(
@@ -203,6 +241,7 @@ def build_context(
         "answer_text": "\n".join(block["text"] for block in section["blocks"]),
         "rating": rating,
         "rating_summary": rating_summary or {},
+        "rating_recommendations": rating_recommendations(rating_summary),
         "findings": list(findings or ()),
         "open_questions": list(open_questions or ()),
         "supporting_evidence_ids": _ids(supporting_evidence),

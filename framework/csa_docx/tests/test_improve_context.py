@@ -98,3 +98,15 @@ def test_extracts_searches_from_reader_and_rating_diagnostics():
         "Verify this answer issue: The answer says every host, but the facts name two.",
         "Check evidence for B1: restore the missing fallback row",
     ]
+
+
+def test_rating_searches_are_not_truncated_by_ordinary_gap_limit():
+    tips = [f"check rating gap {index}" for index in range(1, 13)]
+    out = extract_improvement_searches(
+        "QUESTION: ordinary gap",
+        rating_summary={"improve": {"B1": tips}},
+        rating_limit=12,
+    )
+    assert out[0] == "ordinary gap"
+    assert len(out) == 13
+    assert out[-1] == "Check evidence for B1: check rating gap 12"

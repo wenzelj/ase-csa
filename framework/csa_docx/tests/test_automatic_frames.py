@@ -59,3 +59,14 @@ def test_requirement_binding_and_comment_exclusion():
     assert len(profile["slots"]) == 1
     assert profile["slots"][0]["requirements"] == ["NEW-01"]
     assert TF.question_profile("New topic", "NEW", qs[1:]) is None
+
+
+def test_frame_card_distinguishes_unbound_matrix_rows_from_missing_evidence():
+    res = {"status": "OK", "key": "ID", "slots": [{
+        "id": "S1", "question": "Which directory is used?", "requirements": ["SEP-ID-01"],
+        "findings": [], "matrix": [{"id": "E-2646", "claim": "The host authenticates against the INTERNAL domain"}]
+    }]}
+    text = "\n".join(TF.card_lines(res))
+    assert "No host-setting finding was generated" in text
+    assert "E-2646" in text
+    assert "the captures bind nothing" not in text

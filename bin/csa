@@ -2601,8 +2601,13 @@ def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None,
                  f"PROJECT={p.get('label')} ({p['key']})  -- confirmed by the user via `csa use`; do not ask again.",
                  "WORKSPACE=."]
         if inline:
-            lines = [f"Load and follow this agent definition:\n{(CANON_AGENTS / r['file']).read_text(encoding='utf-8')}\n",
-                     f"Act as the {r['title']}.",
+            # Inline/local prompts must be self-contained.  Embed the agent
+            # text when available, but do not tell the model to load files;
+            # this also keeps test and notebook callers independent of the
+            # repository-relative agent path.
+            agent_path = CANON_AGENTS / r['file']
+            agent_text = agent_path.read_text(encoding='utf-8') if agent_path.is_file() else ""
+            lines = ([agent_text] if agent_text else []) + [f"Act as the {r['title']}.",
                      f"PROJECT={p.get('label')} ({p['key']})", "WORKSPACE=inline inputs below"]
     else:
         prompt_work_dir = str(_move_work(p)) if move_mode else p["work_dir"]
@@ -5338,6 +5343,10 @@ def cmd_improve(a):
     context["rating"] = str((rating_summary or {}).get("latest") or context.get("rating") or "") or None
     context["base_document_hash"] = context.get("document_hash") or context.get("base_document_hash")
     context["rating_summary"] = rating_summary or context.get("rating_summary") or {}
+    # Refresh stable recommendation IDs even when a legacy context.json is
+    # reused.  Without this, the model would still receive unstructured rating
+    # prose on the next Improve run and could omit recommendations silently.
+    context["rating_recommendations"] = improve_context.rating_recommendations(context["rating_summary"])
     if cited_ids:
         context["supporting_evidence_ids"] = sorted(cited_ids)
         context["related_evidence"] = evidence_rows
@@ -5366,11 +5375,15 @@ def cmd_improve(a):
         try:
             from csa_docx import gap_lookup, evidence_live
             questions = improve_context.extract_improvement_searches(
-                context.get("answer_text", ""), reader_review, rating_summary)
+                context.get("answer_text", ""), reader_review, rating_summary,
+                rating_limit=max(24, len(improve_context.rating_recommendations(rating_summary))))
             old_questions = context.get("open_questions") or []
             questions += [q for q in old_questions if q not in questions]
             excluded = (legacy_docx(p).name,) if legacy_docx(p) else ()
-            for n, question in enumerate(questions[:8], 1):
+            # Keep ordinary gaps bounded, but do not silently drop rating
+            # recommendations before their evidence has been searched.
+            max_searches = 8 + len(improve_context.rating_recommendations(rating_summary))
+            for n, question in enumerate(questions[:max_searches], 1):
                 result = gap_lookup.lookup_gap(local_path(p["project_root"]),
                                                f"DR-{key}-IMPROVE-{n}", question,
                                                exclude=excluded)
@@ -5495,36 +5508,18 @@ def cmd_import_answers(a):
 
     for node in nodes:
         key = str(node["key"])
-        card_path = cards / f"{key}.json"
-        if card_path.is_file():
-            card = json.loads(card_path.read_text(encoding="utf-8"))
-        else:
-            # The status projection intentionally omits the full card.  Build
-            # the same question-bearing card used by Draft before mapping the
-            # rendered document; passing the raw status node leaves questions
-            # absent and makes import fail on otherwise valid sections.
-            live_spec = spec_cli.load(docx, None, work)
-            live_node = doc_spec.resolve(live_spec, node.get("number") or key)
-            if not live_node:
-                results.append({"outcome": "AMBIGUOUS", "state": "not-answered", "section_key": key,
-                                "provenance": {}, "rating": {"assessment_status": "unresolved"},
-                                "warnings": [], "unmappable": [], "open_questions": [],
-                                "eligible_for_improve": False, "message": "section is not in the live document specification"})
-                continue
-            card = section_card.card(live_node, live_spec, None, evidence=False)
-        if not isinstance(card.get("questions"), list):
-            # A previous failed attempt may have persisted the raw status node
-            # before validation.  Replace that incomplete cache with the live
-            # question-bearing card so resume repairs the same section.
-            live_spec = spec_cli.load(docx, None, work)
-            live_node = doc_spec.resolve(live_spec, node.get("number") or key)
-            if not live_node:
-                results.append({"outcome": "AMBIGUOUS", "state": "not-answered", "section_key": key,
-                                "provenance": {}, "rating": {"assessment_status": "unresolved"},
-                                "warnings": [], "unmappable": [], "open_questions": [],
-                                "eligible_for_improve": False, "message": "section is not in the live document specification"})
-                continue
-            card = section_card.card(live_node, live_spec, None, evidence=False)
+        # Always rebuild the card from the live specification and current evidence.
+        # An imported answer must not reuse a stale question-only card produced by
+        # an earlier answered-document import.
+        live_spec = spec_cli.load(docx, None, work)
+        live_node = doc_spec.resolve(live_spec, node.get("number") or key)
+        if not live_node:
+            results.append({"outcome": "AMBIGUOUS", "state": "not-answered", "section_key": key,
+                            "provenance": {}, "rating": {"assessment_status": "unresolved"},
+                            "warnings": [], "unmappable": [], "open_questions": [],
+                            "eligible_for_improve": False, "message": "section is not in the live document specification"})
+            continue
+        card = section_card.card(live_node, live_spec, local_path(p["project_root"]), evidence=True)
         prior = existing_record(key)
         recorded_hash = (prior.get("provenance") or {}).get("source_document_hash")
         outcome = answered_import.source_outcome(docx, recorded_hash=recorded_hash)

@@ -42,6 +42,13 @@ def _strings(value: Any, name: str) -> tuple[str, ...]:
         raise ContractError(f"{name} must be a list of strings")
     result = []
     for item in value:
+        # Improve models sometimes return unresolved questions as structured
+        # objects even though the wire contract is a list of strings. Keep
+        # the contract compact while accepting that harmless representation.
+        if isinstance(item, Mapping) and name == "remaining_questions":
+            identifier = _text(item.get("id"), f"{name}.id", required=False)
+            reason = _text(item.get("reason"), f"{name}.reason", required=False)
+            item = f"{identifier}: {reason}" if identifier and reason else identifier or reason
         result.append(_text(item, name))
     return tuple(result)
 
@@ -76,6 +83,11 @@ class EditOperation:
             raise ContractError(f"edit.evidence_ids contains invalid IDs: {', '.join(invalid)}")
         is_row = operation in {"replace_row", "insert_row", "delete_row"}
         after = _edit_text(value.get("after"), "edit.after", row=is_row, required=operation != "keep")
+        # Local models commonly echo the unchanged rating text in a keep
+        # operation.  It is semantically harmless; canonicalise it away so a
+        # proposal is not rejected before its real edits are inspected.
+        if operation == "keep" and after == _edit_text(value.get("before"), "edit.before", row=is_row):
+            after = ""
         return cls(
             block_id=_text(value.get("block_id"), "edit.block_id"),
             operation=operation,

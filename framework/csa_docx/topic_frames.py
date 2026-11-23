@@ -677,7 +677,7 @@ def card_lines(res: dict) -> list[str]:
             out.append(f"Answer in {s['answer_block']}.")
         if not s["findings"] and s.get("matrix"):
             out.append("- Related verified matrix rows (check whether they answer the question):" if generated
-                       else "- the captures bind nothing to this slot. The evidence matrix holds these rows:")
+                       else "- No host-setting finding was generated for this slot. Related verified matrix rows are shown below; use them when they answer the question:")
             out += [f"- {c['claim'][:240]} ({c['id']})" for c in s["matrix"]]
         elif not s["findings"]:
             out.append("- No related verified matrix rows were selected. Check the evidence pack and record any remaining gap."

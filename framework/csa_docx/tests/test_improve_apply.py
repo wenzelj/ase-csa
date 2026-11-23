@@ -39,3 +39,18 @@ def test_apply_refuses_document_drift_without_mutation(tmp_path):
     with pytest.raises(ValueError, match="changed since"):
         apply_proposal(document, payload, context, tmp_path / "backups")
     assert list((tmp_path / "backups").glob("*")) == []
+
+
+def test_rating_input_includes_answer_sheet_traceability_without_requiring_docx_ids(tmp_path):
+    document = tmp_path / "assessment.txt"
+    document.write_text("3.4 Time\nThe current answer.\n", encoding="utf-8")
+    cards = tmp_path / "cards"
+    cards.mkdir()
+    (cards / "GEN.json").write_text('{"questions":[{"id":"B1"}]}', encoding="utf-8")
+    (cards / "GEN.answer.md").write_text("## B1\nFacts:\n- Host fact (E-004)\n", encoding="utf-8")
+    text, ids = __import__("csa_docx.improve_apply", fromlist=["_rating_input"])._rating_input(
+        tmp_path, "GEN", document, {"section_key": "3.4"})
+    assert ids == ["B1"]
+    assert "ANSWER-SHEET TRACEABILITY" in text
+    assert "E-004" in text
+    assert "must not be recommended as a document-text edit" in text

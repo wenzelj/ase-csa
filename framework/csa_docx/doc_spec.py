@@ -38,6 +38,17 @@ NS = {"w": W}
 _q = lambda tag: f"{{{W}}}{tag}"  # noqa: E731
 
 STAMP_PREFIX = "_csa_"
+_COMPATIBLE_STAMPS = {frozenset({"_csa_GOVERNANCE_NOTE_NEXT_STEPS", "_csa_MIGRATION_DISCOVERY"})}
+
+
+def _primary_stamp(stamps: list[str]) -> str | None:
+    """Choose the owning stamp when a legacy singleton bookmark was retained."""
+    if not stamps:
+        return None
+    for stamp in stamps:
+        if stamp == "_csa_MIGRATION_DISCOVERY":
+            return stamp
+    return stamps[0]
 GUIDANCE_AUTHORS = ("CSA Template", "CSA Guidance")
 SKIP_STYLES = {"Figure", "Caption", "FigureSource", "TOCHeading", "Title", "Subtitle"}
 # A figure slot is a Figure paragraph (image or placeholder) with its Caption and FigureSource paragraphs.
@@ -344,7 +355,7 @@ def read(path: Path | str) -> dict:
             visible = shown_path.get(level) or ""
             if level <= 2:
                 node = {"title": text, "level": level, "number": visible, "path": hpath, "hid": f"@H{hpath}",
-                        "stamp": stamps[0] if stamps else None, "stamps": stamps,
+                        "stamp": _primary_stamp(stamps), "stamps": stamps,
                         "parent": h1["path"] if (level == 2 and h1) else None,
                         "parts": [], "guidance": [], "comments": [], "children": [], "figures": [], "facets": {}}
                 nodes.append(node)
@@ -562,7 +573,7 @@ def lint(spec: dict) -> list[dict]:
     req_seen: dict[str, str] = {}
     for n in spec["nodes"]:
         keys.setdefault(n["key"], []).append(n["number"] or n["hid"])
-        if len(n["stamps"]) > 1:
+        if len(n["stamps"]) > 1 and frozenset(n["stamps"]) not in _COMPATIBLE_STAMPS:
             out.append({"level": "ERROR", "code": "TWO_STAMPS", "node": n["key"], "message": f"{n['number']} {n['title']}: stamps {n['stamps']}"})
         fam = families(n)
         if len(fam) > 1:

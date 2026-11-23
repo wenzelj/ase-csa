@@ -182,6 +182,34 @@ def _check_row(row: dict, idx) -> tuple[bool, str]:
     return False, f"{res.get('verdict')}: {detail}" if detail else str(res.get("verdict"))
 
 
+def _empty_evidence_error(repo, rel_path: str, rows: list[dict]) -> str | None:
+    """Reject a false-success empty result for an evidence-bearing source.
+
+    Empty rows remain valid for generated sidecars and ordinary narrative/log files.
+    For a source with several deterministic key/value observations, however, an
+    empty model result is not enough to prove that there was no new evidence.  This
+    content-based guard is deliberately independent of application, script, host,
+    filename, or capture layout so both legacy and newer intake producers use the
+    same contract.
+    """
+    if rows:
+        return None
+    text = "\n".join(t or "" for (t,) in repo.con.execute(
+        "SELECT text FROM indexed_chunk WHERE rel_path=? ORDER BY id", (rel_path,)))
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    key_value = sum(1 for line in lines if re.match(r"^[^:]{1,100}:\s*\S+", line))
+    delimited = 0
+    for line in lines:
+        delimiter = "\t" if "\t" in line else "," if "," in line else None
+        if delimiter and len([part for part in line.split(delimiter) if part.strip()]) >= 2:
+            delimited += 1
+    if key_value >= 3 or delimited >= 2:
+        kind = "key/value" if key_value >= 3 and key_value >= delimited else "tabular"
+        return (f"source contains structured {kind} observations but the agent "
+                "returned no evidence rows; retry required")
+    return None
+
+
 def _parse(agent_output_json):
     """Return {rel_path: entry-or-error-string}, or raise ValueError when nothing is usable."""
     data = agent_output_json
@@ -366,6 +394,8 @@ def apply_batch(record_id, agent_output_json, *, repo, rel_paths=None, quote_ind
                             graph_errors = _validate_graph_items(entry.get("graph_items", []))
                             if graph_errors:
                                 error = "malformed graph_items: " + "; ".join(graph_errors)
+                            else:
+                                error = _empty_evidence_error(r, rel, rows)
                 if error is not None:
                     r.intake.complete_file(record_id, rel, error=error)
                     summary["files_failed"] += 1

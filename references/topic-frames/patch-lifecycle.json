@@ -26,6 +26,11 @@
    "search": [
     "WSUS",
     "WUServer"
+   ],
+   "look_for": [
+    "Windows Update configuration",
+    "WUServer",
+    "UseWUServer"
    ]
   },
   {
@@ -74,6 +79,10 @@
    "search": [
     "Get-HotFix",
     "InstalledOn"
+   ],
+   "look_for": [
+    "installed-hotfix capture",
+    "installed on"
    ]
   },
   {

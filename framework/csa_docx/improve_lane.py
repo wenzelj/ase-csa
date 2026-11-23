@@ -81,6 +81,22 @@ def _context_evidence_ids(context: Mapping[str, Any]) -> set[str]:
     return ids
 
 
+def _rating_recommendations(context: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Read stable rating recommendation IDs, with a legacy-context fallback."""
+    supplied = context.get("rating_recommendations")
+    if isinstance(supplied, list):
+        return [item for item in supplied
+                if isinstance(item, Mapping) and item.get("id") and item.get("text")]
+    summary = context.get("rating_summary") or {}
+    result = []
+    for block, tips in (summary.get("improve") or {}).items():
+        for index, tip in enumerate(tips, 1):
+            text = " ".join(str(tip).split())
+            if text:
+                result.append({"id": f"rating:{block}.{index}", "block": str(block), "text": text})
+    return result
+
+
 def validate_for_context(
     proposal: ImprovementProposal | Mapping[str, Any],
     context: Mapping[str, Any],
@@ -101,8 +117,11 @@ def validate_for_context(
     answer_text = str(context.get("answer_text") or "")
     available = _context_evidence_ids(context)
     cited = set(typed.evidence_ids)
+    recommendations = _rating_recommendations(context)
+    addressed: set[str] = set()
     for edit in typed.edits:
         cited.update(edit.evidence_ids)
+        addressed.update(edit.addresses)
         if edit.operation != "keep" and edit.before not in answer_text:
             errors.append(f"{edit.block_id}: before text is not in the current answer")
         if re.search(r"\bE-\d+\b", edit.after):
@@ -117,6 +136,36 @@ def validate_for_context(
     unknown = sorted(cited - available)
     if unknown:
         errors.append("proposal cites evidence outside the supplied context: " + ", ".join(unknown))
+    # Every rating recommendation must be accounted for.  A changed edit
+    # covers it through addresses; an unresolved item must carry the stable ID
+    # in remaining_questions.  This prevents a short rating-only edit from
+    # being presented as a complete improvement.
+    if recommendations:
+        unresolved_text = "\n".join(typed.remaining_questions)
+        for item in recommendations:
+            rec_id = str(item["id"])
+            if rec_id in addressed:
+                continue
+            required_ids = {value for value in str(item.get("evidence_ids") or "").split(",") if value}
+            quoted = [value.strip() for value in str(item.get("quoted_text") or "").split("||") if value.strip()]
+            must_edit = str(item.get("must_edit") or "").lower() == "true"
+            evidence_ready = required_ids and required_ids.issubset(available)
+            # For advice such as "replace 'old' with 'new'", only the first
+            # quoted value is the current-text anchor.  Counting the proposed
+            # replacement as present would make an unanchored edit mandatory.
+            text_ready = bool(quoted and quoted[0] in answer_text)
+            citation_only = bool(re.search(r"\b(cite|citation|support)\b", str(item.get("text") or ""), re.I))
+            # A citation request without a supplied evidence row may remain
+            # open. Structural corrections (replace, split, reword, etc.) are
+            # required when the current answer gives a safe anchor. A rating
+            # verb alone is not an anchor: for example, "replace Not
+            # Applicable" must remain open when that text is not present,
+            # rather than forcing the model to invent a document edit.
+            actionable = evidence_ready or (text_ready and not citation_only)
+            if actionable:
+                errors.append(f"{rec_id}: actionable rating recommendation must be implemented by a changed edit")
+            elif rec_id not in unresolved_text:
+                errors.append(f"{rec_id}: rating recommendation is not addressed")
     if typed.rating_decision == "change" and typed.new_rating == "Not Met":
         basis = (typed.rating_basis or "").lower()
         if any(phrase in basis for phrase in _ABSENCE_ONLY):

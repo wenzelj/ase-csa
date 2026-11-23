@@ -40,6 +40,26 @@ def test_a_row_must_hold_a_topic_phrase_and_a_word_of_the_question():
     assert ids(found) == ["E-010"]
 
 
+def test_old_area_spelling_and_collector_term_still_surface_identity_evidence():
+    rows = [{"evidence_id": "E-2646", "csa_area": "Identity and Access", "status": "VERIFIED",
+             "claim": "ROKBWECOWS2 authenticates against the INTERNAL QR domain and the kiosk user is in the Kiosk OU"}]
+    found = M.candidates(
+        rows,
+        "Which directory do the hosts and users authenticate against, and is it the IT directory or an OT-resident one?",
+        ["PartOfDomain"], "identity_and_authentication")
+    assert ids(found) == ["E-2646"]
+
+
+def test_collector_only_slot_surfaces_same_area_rows_without_claim_word_overlap():
+    rows = [{"evidence_id": "E-003", "csa_area": "general_asset_inventory", "status": "VERIFIED",
+             "claim": "The Traction SCADA discovery scope names 17 servers"}]
+    found = M.candidates(
+        rows,
+        "Which hosts make up the system, what role does each play, where are they, and what platform and operating system does each run on?",
+        ["Win32_ComputerSystem", "OSVersion"], "asset_inventory")
+    assert ids(found) == ["E-003"]
+
+
 def test_the_who_could_confirm_tail_is_not_part_of_the_search():
     t = "which time connections were observed to which servers, which the network owner could confirm."
     assert G.strip_confirmers(t) == "which time connections were observed to which servers"

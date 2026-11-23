@@ -50,8 +50,17 @@
         ]
       },
       "search": [
+        "default share",
+        "Remote Admin",
         "SmbShare",
         "net share"
+      ],
+      "look_for": [
+        "lists only",
+        "only ADMIN$",
+        "IPC$",
+        "default share",
+        "Remote Admin"
       ]
     },
     {

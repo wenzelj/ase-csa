@@ -541,7 +541,9 @@ def superseded(row: dict, latest: dict[tuple[str, str], tuple[str, list[str]]]) 
 AREA_ALIASES = [
     {"identity_and_authentication", "identity_authentication", "identity_and_access"},
     {"internet_and_smtp", "internet_access_communications"},
-    {"asset_inventory", "general_asset_inventory"},
+    # Inventory sources are sometimes classified as Infrastructure by intake
+    # and sometimes as General / Asset Inventory. They are the same card topic.
+    {"asset_inventory", "general_asset_inventory", "infrastructure"},
     {"infrastructure_dependencies", "infrastructure_and_hosting"},
     {"isolation_and_resilience", "availability_and_resilience"},
     {"vendor_access", "operations_and_support"},
@@ -598,11 +600,34 @@ def evidence_pack(node: dict, qs: list[dict], workspace: Path | None, extra_sear
             continue
         cap = REGISTER_ROWS_PER_QUESTION if q.get("kind") == "register" else None
         qwords = _words(q["text"]) | _words(node["title"])
+        register_hosts: set[str] = set()
+        if q.get("kind") == "register" and q.get("columns") and re.search(r"host", str(q["columns"][0]), re.I):
+            # A host register must be able to draw from an inventory source
+            # even when intake classified that source under Infrastructure.
+            # Keep the widening scoped to registered hosts so unrelated estate
+            # rows do not enter a generic card.
+            reg = host_register(workspace)
+            if reg:
+                register_hosts = {h.upper() for g in reg.get("groups", []) for h in g.get("hosts", [])}
+                register_hosts |= {u.get("host", "").upper() for u in reg.get("uncaptured", []) if u.get("host")}
+            qwords |= {"inventory", "host", "role", "site", "environment", "server", "workstation"}
         searched = [f"matrix rows recorded for {node['title']}"]
         scored: dict[str, tuple] = {}
         for r in own:
             overlap = len(qwords & _words((r.get("claim") or "") + " " + (r.get("question") or "")))
             scored[r["evidence_id"]] = (_STATUS_RANK.get(r.get("status", ""), 5), -overlap, r)
+        if register_hosts:
+            for r in rows:
+                eid = r["evidence_id"].upper()
+                if eid in rejected or eid in skip or eid in scored:
+                    continue
+                claim = (r.get("claim") or "").upper()
+                if not any(re.search(rf"(?<![A-Z0-9]){re.escape(h)}(?![A-Z0-9])", claim) for h in register_hosts):
+                    continue
+                overlap = len(qwords & _words((r.get("claim") or "") + " " + (r.get("question") or "")))
+                source = _norm(r.get("source_title", ""))
+                inventory_boost = 6 if "inventor" in source or "hosts and roles" in _norm(r.get("question", "")) else 0
+                scored[eid] = (_STATUS_RANK.get(r.get("status", ""), 5), -(overlap + inventory_boost), r)
         queries = [node["title"] + " " + " ".join(sorted(qwords - _words(node["title"]))[:4])]
         queries += (extra_searches or {}).get(q["id"], [])
         if q.get("kind") == "register" and q.get("columns") and not re.search(r"host", str(q["columns"][0]), re.I):
@@ -947,9 +972,6 @@ def _established(node: dict, qs: list[dict], pack: dict, workspace: Path | None)
     return out
 
 
-_HOSTNAME = re.compile(r"\b[A-Z]{3}PRD[A-Z]{3}\d{3}\b")
-
-
 def host_register(workspace: Path | None) -> dict | None:
     """Captured in-scope hosts grouped by role, plus named-but-not-captured hosts of the system.
 
@@ -958,17 +980,61 @@ def host_register(workspace: Path | None) -> dict | None:
     if not workspace:
         return None
     import csv
+    # V2's authoritative host and ownership records live in SQLite. The old
+    # CSV register may still exist beside a V2 project, but it is a legacy
+    # capture view and can omit owned inventory hosts and workstations.
+    try:
+        import os
+        import sqlite3
+        from csa_docx import v2_access
+        db = v2_access.active_db(Path(workspace))
+    except (ImportError, OSError, sqlite3.Error):
+        db = None
+    if db is not None:
+        app_key = os.environ.get("CSA_PROJECT", "").strip()
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as con:
+            if not app_key:
+                keys = [r[0] for r in con.execute(
+                    "SELECT DISTINCT application_key FROM application_scope WHERE membership='owned' "
+                    "AND active=1 AND review_state!='rejected' ORDER BY application_key")]
+                app_key = keys[0] if len(keys) == 1 else ""
+            if not app_key:
+                return None
+            rows = con.execute(
+                "SELECT h.name, COALESCE(h.role, ''), COALESCE(h.site, '') "
+                "FROM host h JOIN application_scope s ON s.host_name=h.name "
+                "WHERE s.application_key=? AND s.membership='owned' AND s.active=1 "
+                "AND s.review_state!='rejected' AND h.status!='retired' "
+                "ORDER BY h.site, h.name", (app_key,)).fetchall()
+        groups: dict[str, dict] = {}
+        for host, role_value, site_value in rows:
+            role = (role_value or "").strip() or "role not recorded"
+            group = groups.setdefault(role.casefold(), {"role": role, "hosts": [], "sites": []})
+            group["hosts"].append(host)
+            site = (site_value or "").strip()
+            if site and site not in group["sites"]:
+                group["sites"].append(site)
+        gl = sorted(groups.values(), key=lambda g: (-len(g["hosts"]), g["role"]))
+        return {"application": app_key, "groups": gl,
+                "total": sum(len(g["hosts"]) for g in gl), "uncaptured": [], "unnamed": [],
+                "zone_conflicts": []}
     d = Path(workspace) / "csa-work" / "hosts"
     hf = d / "hosts.csv"
     if not hf.is_file():
         return None
     rows = _file_rows(d.parent, "hosts/hosts.csv")
+    # Host names are project data, not a framework naming convention. Build
+    # the matcher from the register itself for legacy projects.
+    known_hosts = sorted({str(r.get("host") or "").strip() for r in rows if r.get("host")},
+                         key=len, reverse=True)
+    host_rx = (re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(h) for h in known_hosts)
+                          + r")(?![A-Za-z0-9_-])", re.I) if known_hosts else None)
     fill: dict[str, str] = {}
     rf = d / "roles.csv"
     if rf.is_file():
         for r in csv.DictReader(rf.open(encoding="utf-8")):
             if r.get("kind") in ("process", "service") and r.get("role"):
-                for h in _HOSTNAME.findall(r.get("basis") or ""):
+                for h in (host_rx.findall(r.get("basis") or "") if host_rx else []):
                     fill.setdefault(h, r["role"])
     groups: dict[str, dict] = {}
     uncaptured = []

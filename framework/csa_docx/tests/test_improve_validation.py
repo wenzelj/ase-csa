@@ -109,3 +109,84 @@ def test_not_met_cannot_rest_only_on_absence():
         }]
     ), context())
     assert "Not Met cannot be based only on an absence of evidence" in errors
+
+
+def test_every_rating_recommendation_must_be_addressed():
+    rated = context(
+        rating_summary={"improve": {"B1": ["cite the host row", "name the owner"]}},
+        rating_recommendations=[
+            {"id": "rating:B1.1", "block": "B1", "text": "cite the host row"},
+            {"id": "rating:B1.2", "block": "B1", "text": "name the owner"},
+        ],
+        improvement_findings=[{"id": "rating:B1"}],
+    )
+    errors = validate_for_context(proposal(edits=[{
+        "block_id": "B1", "operation": "insert_after",
+        "before": "The system uses the primary time source.",
+        "after": "The host row is also recorded.", "reason": "Add the cited host detail.",
+        "evidence_ids": ["E-004"], "addresses": ["rating:B1.1"],
+    }]), rated)
+    assert "rating:B1.2: rating recommendation is not addressed" in errors
+
+
+def test_rating_recommendation_can_be_explicitly_deferred():
+    rated = context(
+        rating_recommendations=[{"id": "rating:B1.1", "block": "B1", "text": "name the owner"}],
+        improvement_findings=[{"id": "rating:B1"}],
+    )
+    errors = validate_for_context(proposal(edits=[{
+        "block_id": "B1", "operation": "insert_after",
+        "before": "The system uses the primary time source.",
+        "after": "The host row is also recorded.", "reason": "Add the cited host detail.",
+        "evidence_ids": ["E-004"], "addresses": [],
+    }], remaining_questions=["rating:B1.1: no supplied evidence identifies the inventory owner."]), rated)
+    assert "B1: changed edits must address a supplied rating, reader or gap finding" in errors
+    assert not any("rating:B1.1: rating recommendation is not addressed" in error for error in errors)
+
+
+def test_unanchored_rating_recommendation_can_be_deferred():
+    rated = context(
+        rating_recommendations=[{
+            "id": "rating:B1.1", "block": "B1", "text": "replace 'Not Applicable' with 'Not Met'",
+            "evidence_ids": "", "quoted_text": "Not Applicable || Not Met", "must_edit": "true",
+        }],
+    )
+    errors = validate_for_context(proposal(remaining_questions=[{"id": "rating:B1.1", "reason": "No evidence."}]), rated)
+    assert not any("rating:B1.1" in error for error in errors)
+
+
+def test_replacement_recommendation_uses_old_text_as_anchor():
+    rated = context(
+        answer_text="The rating is Not Met.",
+        rating_recommendations=[{
+            "id": "rating:B1.1", "block": "B1", "text": "replace 'Not Applicable' with 'Not Met'",
+            "evidence_ids": "", "quoted_text": "Not Applicable || Not Met", "must_edit": "true",
+        }],
+    )
+    errors = validate_for_context(proposal(remaining_questions=[{
+        "id": "rating:B1.1", "reason": "The requested old text is not present."
+    }]), rated)
+    assert not any("rating:B1.1" in error for error in errors)
+
+
+def test_named_available_evidence_recommendation_cannot_be_deferred():
+    rated = context(
+        subsection_data={"available_evidence_ids": ["E-004"]},
+        rating_recommendations=[{
+            "id": "rating:B1.1", "block": "B1", "text": "cite E-004 for the host row",
+            "evidence_ids": "E-004", "quoted_text": "", "must_edit": "false",
+        }],
+    )
+    errors = validate_for_context(proposal(remaining_questions=[{"id": "rating:B1.1", "reason": "Deferred."}]), rated)
+    assert "rating:B1.1: actionable rating recommendation must be implemented by a changed edit" in errors
+
+
+def test_citation_without_supplied_evidence_can_remain_open():
+    rated = context(
+        rating_recommendations=[{
+            "id": "rating:B1.1", "block": "B1", "text": "cite evidence for the ownership row",
+            "evidence_ids": "", "quoted_text": "", "must_edit": "true",
+        }],
+    )
+    errors = validate_for_context(proposal(remaining_questions=[{"id": "rating:B1.1", "reason": "No verified ownership evidence."}]), rated)
+    assert not any("rating:B1.1" in error for error in errors)
