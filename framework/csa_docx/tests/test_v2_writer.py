@@ -18,9 +18,10 @@ def test_packet_is_stable_and_contains_new_instructions_only():
     second = v2_writer.build_packet(project="test", subsection="TIME", card=_card())
     assert first["packet_hash"] == second["packet_hash"]
     assert first["packet_version"] == "v2-writer-packet-v2"
-    assert first["instructions"].startswith("# V2 writer instructions")
+    assert first["instructions"].startswith("ANSWER CONTRACT: answer-contract-v1")
+    assert "# V2 evidence adapter instructions" in first["instructions"]
     assert first["output_contract"]["version"] == "v2-output-v1"
-    assert "answer-contract-v1" not in json.dumps(first["instructions"])
+    assert "answer-contract-v1" in json.dumps(first["instructions"])
     assert "package" not in first["card"]
     assert "evidence" not in first["card"]
     assert "evidence_package" not in first
@@ -28,6 +29,24 @@ def test_packet_is_stable_and_contains_new_instructions_only():
     assert [row["evidence_id"] for row in first["evidence"]["evidence"]] == ["E-001"]
     assert "evidence_slices" not in first
     assert "answer_plan" not in first
+
+
+def test_v2_uses_the_same_writer_contract_as_the_legacy_prompt():
+    from csa_docx import answer_contract, prompts
+    packet = v2_writer.build_packet(project="test", subsection="TIME", card=_card())
+    legacy, _ = prompts.assemble(set(), None)
+    shared = answer_contract.render()
+    assert packet["instructions"].startswith(shared)
+    assert legacy.startswith(shared)
+    assert packet["instructions"].split("# V2 evidence adapter instructions", 1)[0].strip() == shared.strip()
+
+
+def test_v2_writer_requires_multi_point_stories_to_use_paragraphs():
+    packet = v2_writer.build_packet(project="test", subsection="TIME", card=_card())
+    instructions = packet["instructions"]
+    assert "READABILITY:" in instructions
+    assert "2 to 4 short paragraphs" in instructions
+    assert "one Story line per paragraph" in instructions
 
 
 def test_packet_carries_writing_purpose_and_existing_content():
@@ -78,7 +97,7 @@ def test_focused_packet_routes_native_rows_from_digest_ids():
 def test_prompt_is_self_contained_and_does_not_require_legacy_reading():
     packet = v2_writer.build_packet(project="test", subsection="TIME", card=_card())
     prompt = v2_writer.render_prompt(packet, card_path="cards/TIME.md", sheet_path="cards/TIME.answer.md")
-    assert prompt.startswith("Act as the V2 Simple Writer")
+    assert prompt.startswith("Act as the CSA Writer")
     assert "Do not load legacy agent files" in prompt
     assert "REQUIRED_READING" not in prompt
     assert "cards/TIME.answer.md" in prompt

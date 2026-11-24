@@ -47,20 +47,37 @@ def test_default_v2_project_remains_compatibility_until_selected(tmp_path):
 
 
 def _gate_project(tmp_path: Path, accepted: bool) -> tuple[Path, Path]:
+    from csa_docx.v2repo import graph as _graph  # noqa: F401 — adds Repo.graph
+
     workspace = tmp_path / "gate-project"
     work = workspace / "csa-work-v2"
     repo = Repo(work)
     with repo.tx():
-        repo.hosts.create("APP01", role="application")
-        repo.application_scope.add("test-app", "APP01", "owned", basis="inventory", review_state="accepted")
+        for host in ("APP01", "APP02", "PEER01", "IDLE01"):
+            repo.hosts.create(host, role="application")
+        repo.application_ownership.add("test-app", "APP01", "inventory", review_state="accepted", by="test")
+        repo.application_ownership.add("test-app", "APP02", "inventory", review_state="accepted", by="test")
+        repo.application_scope.add("test-app", "IDLE01", "peer", active=False)
+        repo.con.execute("INSERT INTO flow (src_host,dst_host,port) VALUES ('APP01','APP02',1433)")
+        repo.con.execute("INSERT INTO flow (src_host,dst_host,port) VALUES ('APP01','PEER01',443)")
         repo.evidence.create(claim="APP01 is evidenced.", question="What is APP01?", area="test",
                              source_title="capture.txt", excerpt="APP01", status="VERIFIED")
         repo.con.execute("INSERT INTO indexed_file(rel_path, sha256, size) VALUES ('capture.txt','x',1)")
+        repo.graph.refresh()
     repo.close()
+    from csa_docx import v2_cleanup, v2scope
+    assert v2scope.rebuild(workspace, work, "test-app")["status"] == "OK"
+    with sqlite3.connect(work / "csa.sqlite") as con:
+        con.execute(v2_cleanup.PROVENANCE_TABLE)
+        con.execute(
+            "INSERT INTO evidence_provenance "
+            "(evidence_id,state,canonical_paths,candidates,original_source,reason,checked_at) "
+            "VALUES ('E-0001','canonical','[\"capture.txt\"]','[]','capture.txt','','2026-11-15T00:00:00Z')"
+        )
     if accepted:
         acceptance = work / "acceptance"
         acceptance.mkdir()
-        for name in ("dual-run.json", "draft-lane.json"):
+        for name in ("dual-run.json", "draft-lane.json", "native-audit.json"):
             (acceptance / name).write_text(json.dumps({"status": "OK", "recorded_at": "2026-11-15T00:00:00Z"}))
     registry = tmp_path / "PROJECTS.yaml"
     registry.write_text("projects:\n"
@@ -72,7 +89,7 @@ def _gate_project(tmp_path: Path, accepted: bool) -> tuple[Path, Path]:
     return registry, work
 
 
-def test_cutover_gate_allows_explicit_provisional_scope_with_warning(tmp_path):
+def test_cutover_gate_blocks_provisional_scope_until_full_acceptance(tmp_path):
     registry, work = _gate_project(tmp_path, accepted=False)
     with sqlite3.connect(work / "csa.sqlite") as con:
         con.execute("UPDATE application_scope SET review_state='proposed'")
@@ -90,10 +107,10 @@ def test_cutover_gate_allows_explicit_provisional_scope_with_warning(tmp_path):
                              "--project", "test-app", "cutover-gate", "--json"],
                             capture_output=True, text=True, env=env)
     payload = json.loads(result.stdout)
-    assert result.returncode == 0
-    assert payload["status"] == "READY_WITH_WARNINGS"
-    assert payload["checks"]["scope"] is True
-    assert payload["warnings"]
+    assert result.returncode == 2
+    assert payload["status"] == "BLOCKED"
+    assert payload["checks"]["v2_acceptance"] is True
+    assert payload["checks"]["scope"] is False
 
 
 def test_acceptance_record_accepts_provisional_scope_review(tmp_path):

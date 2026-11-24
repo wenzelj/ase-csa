@@ -1033,6 +1033,13 @@ def place_xml(xml: str, t, heading: str, styles_xml: str = "") -> tuple[str, str
 
 def place(work_dir: Path, docx: Path, heading: str, key: str = "", backup: bool = True) -> dict:
     tables = build_all(work_dir, heading, key)
+    if not tables:
+        # A V2 topic may have a configured profile but no host-setting rows for
+        # the requested attributes yet.  This is a legitimate coverage gap,
+        # not an indexing failure.  Return a controlled result so answer
+        # application can complete and the caller can report the missing table
+        # without exposing an IndexError traceback.
+        return {"status": "SKIPPED", "message": f"no populated topic table for '{heading}'"}
     t = tables[0]
     if t["status"] == "NO_PROFILE":
         return {"status": "SKIPPED", "message": f"no topic-table profile for '{heading}'"}

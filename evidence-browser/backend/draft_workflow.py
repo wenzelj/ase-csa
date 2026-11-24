@@ -104,7 +104,12 @@ def snapshot(agents_dir: Path, project: dict[str, str]) -> dict[str, Any]:
                                "kind": node.get("kind") or "", "level": node.get("level") or 2,
                                "document_state": (node.get("status") or {}).get("state", "")}
         if manifest.is_file():
-            answered = manifest.stat().st_mtime
+            # The manifest describes the card/evidence build, not the latest answer
+            # run.  Answer again rewrites the answer sheet and result files while
+            # deliberately retaining the card manifest, so using the manifest here
+            # leaves the Browser showing an old "Last answered" time and stale state.
+            answer_sheet = cards / f"{key}.answer.md"
+            answered = answer_sheet.stat().st_mtime if answer_sheet.is_file() else manifest.stat().st_mtime
             status = stale.get(key, "")
             if answered >= checked_ts or status == "REUSE":
                 state = "current" if checked_ts else "answered"

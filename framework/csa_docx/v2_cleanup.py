@@ -112,8 +112,18 @@ def _resolve_part(part: str, indexed: list[str]) -> list[str]:
     exact = [p for p in indexed if _norm(p) == wanted]
     if exact:
         return exact
-    m = _CAPTURE_PART.match(part.strip())
-    if m:
+    capture_parts = [part.strip()]
+    # Some imported evidence retains the source-root prefix, for example
+    # ``Discovery/tg_discovery_HOST_...: 03_time_status.txt``.  The indexed
+    # path is rooted below that prefix, so match the capture directory by its
+    # basename while retaining the same exact capture-qualified semantics.
+    if ":" in part:
+        prefix, name = part.split(":", 1)
+        capture_parts.append(f"{Path(prefix.strip()).name}: {name.strip()}")
+    for capture_part in capture_parts:
+        m = _CAPTURE_PART.match(capture_part)
+        if not m:
+            continue
         capture, name = m["capture"].casefold(), _norm(m["file"])
         names = [name] + ([name.split(" ", 1)[0]] if " " in name else [])
         for candidate in names:

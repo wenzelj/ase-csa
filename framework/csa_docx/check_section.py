@@ -18,6 +18,7 @@ from pathlib import Path
 
 from csa_docx import section_file
 from csa_docx.check_change import EID_RE, MARKDOWN_RE, STABLE_ID_RE, finding, lint_findings
+from csa_docx.answer_sheet import has_document_metadata
 
 BLOCKS = ("domain", "executive-summary", "governance", "migration", "glossary", "coverage", "discovery-required")
 MODES = ("move",)
@@ -317,6 +318,10 @@ def check(path: Path, workspace: str | None = None, lint: bool = True) -> dict:
 
     # Hygiene on every rendered text (patterns shared with check_change).
     for key, text in section_file.rendered_statements(parsed):
+        if has_document_metadata(text):
+            findings.append(finding("ERROR", "INTERNAL_METADATA_IN_TEXT",
+                                    f"{key!r}: framework evidence metadata in rendered text; keep it in the Evidence table",
+                                    key))
         if EID_RE.search(text):
             findings.append(finding("ERROR", "EID_IN_TEXT", f"{key!r}: evidence ID in rendered text; it belongs in the Evidence table", key))
         if STABLE_ID_RE.search(text):

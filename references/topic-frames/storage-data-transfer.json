@@ -27,7 +27,13 @@
       },
       "search": [
         "MSSQL",
-        "MySQL"
+        "MySQL",
+        "ClearSCADA",
+        "Geo SCADA",
+        "database",
+        "DB_",
+        "DATAFILE",
+        "production"
       ]
     },
     {
@@ -147,6 +153,10 @@
         "file share",
         "message",
         "SQL Server",
+        "ClearSCADA",
+        "Geo SCADA",
+        "DB_",
+        "DATAFILE",
         "inside OT",
         "availability group"
       ]

@@ -221,9 +221,25 @@ def build_package(db, *, subsection_key: str, application_key: str, question: st
 
         def _ev_rank(pr):
             r, reason = pr
+            # Evidence IDs are ingestion order, not topic relevance.  Sorting
+            # all term matches by ID let early generic production rows displace
+            # later, decisive rows such as ClearSCADA database logs and transfer
+            # records from the bounded package.  Keep requested rows first, but
+            # rank supporting evidence by how many of the selected topic terms
+            # actually occur in its claim/question before using the ID as a
+            # deterministic tie-breaker.
+            text = _norm(f"{r.get('claim', '')} {r.get('question', '')}")
+            relevance = sum(1 for term in terms if _norm(term) and _norm(term) in text)
+            # Production host names encode the environment as PRD even when
+            # the claim text does not spell out "production" (common in raw
+            # host-log evidence).  When the frame requests production-first
+            # coverage, give those rows the same priority as an explicit
+            # production label.
+            if "production" in {_norm(term) for term in terms} and re.search(r"\b[A-Z0-9]+PRD[A-Z0-9]*\b", text.upper()):
+                relevance += 2
             return (_EVIDENCE_RANK.get(r.get("status", ""), 5), 0 if reason == "question-evidence" else
                     (1 if reason in ("question-match", "term-match", "area-match") else 2),
-                    reason, (r.get("id") or "").lower())
+                    -relevance, reason, (r.get("id") or "").lower())
         candidates.sort(key=_ev_rank)
         evidence_total = len(candidates)
         # Required question evidence is not optional context.  Keep every

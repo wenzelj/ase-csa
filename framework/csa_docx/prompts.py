@@ -59,6 +59,12 @@ def _plain_language() -> str:
     return rules_digest.plain_language()
 
 
+def _writer_contract() -> str:
+    """Return the shared writer contract used by legacy and V2 routes."""
+    from csa_docx import answer_contract
+    return answer_contract.render()
+
+
 def etag(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
@@ -104,7 +110,10 @@ def assemble(kinds, work_dir, fix: bool = False, frame: bool = False) -> tuple[s
         sources.append((name, source))
         if _body(text):
             parts.append(_fill(_body(text)))
-    return "\n\n".join(parts) + "\n", sources
+    # Keep the authoring contract outside the route-specific prompt files.  V2
+    # supplies a different evidence adapter, but it must receive this exact
+    # same contract (the V1/draft lane gets it here).
+    return _writer_contract() + "\n" + "\n\n".join(parts) + "\n", sources
 
 
 def card_rules(kinds, work_dir=None) -> str:

@@ -1,8 +1,9 @@
-"""Bounded contract shared by CSA answer prompts and answer-sheet validation.
+"""Bounded writer contract shared by every CSA answer route and validation.
 
-This is intentionally compact.  It is a model-facing checklist, not a replacement
-for the validator or the full authoring rules.  The contract has no project-data
-access so it can be safely embedded in every answer prompt.
+This is intentionally compact.  It is the one model-facing writing contract for
+legacy and V2 routes, not a replacement for the validator or full authoring rules.
+Evidence adapters may change the supplied packet, but must not change these rules.
+The contract has no project-data access so it can be safely embedded in every prompt.
 """
 from __future__ import annotations
 
@@ -13,7 +14,9 @@ MAX_BYTES = 12000
 
 _RULES = (
     ("SHEET", "Write one ## B/F block per requested card block, using only the fields that block needs."),
-    ("FACTS", "Every fact is about the system, application, host or practice and ends with cited evidence IDs plus basis and scope."),
+    ("FACTS", "Every fact is about the system, application, host or practice and ends with cited evidence IDs plus internal basis and scope metadata."),
+    ("FACT_FORMAT", "Facts must be Markdown bullet lines using `(E-id, E-id) {observed; scope}`. Never write labelled `Evidence:`, `Basis:` or `Scope:` material in Summary, Story, Text, Rows or other customer-facing prose; the renderer keeps this metadata out of the DOCX."),
+    ("ENVIRONMENT_PRIORITY", "When the evidence covers both production and a non-production environment such as UAT, test or development, the Summary and Story must cover production first. Non-production detail is supplementary and must not replace production coverage."),
     ("EVIDENCE", "Use only evidence IDs present on the card or explicitly added by this run. Never invent, upgrade or broaden evidence."),
     ("SCOPE", "Every host, address, zone, count and role in a fact or prose sentence must be supported by its cited evidence."),
     ("RETENTION", "Preserve supported facts and capture evidence from the answer being replaced, or explicitly say why a dropped fact no longer applies."),
@@ -21,6 +24,8 @@ _RULES = (
     ("TABLES", "Rows start with the exact card header, use exact column counts, group hosts by role and keep totals consistent."),
     ("REQUIREMENTS", "Rate only the stated practice. Include current-state facts, a valid rating and a one-sentence rating reason."),
     ("STORIES", "A Story explains how the capability operates, adds detail not repeated in Summary, and ends with the evidence gap or unknown."),
+    ("READABILITY", "When a requirement Story covers more than one point, write 2 to 4 short paragraphs, one Story line per paragraph, separated by a blank line. Never return a multi-point wall of text."),
+    ("PROSE", "Keep prose readable: one observation per sentence, split long sentences, and keep evidence IDs, framework names and process descriptions out of document prose."),
     ("QUESTIONS", "Use one QUESTION: line for each unresolved fact. Do not turn an unknown into a fact or put a question in Summary."),
     ("REPAIR", "When ERRORS is supplied, rewrite only the named blocks and change only what the reported findings require."),
     ("OUTPUT", "Write only SHEET. Do not write anchors, edit IDs, change files, Word files or tool output."),

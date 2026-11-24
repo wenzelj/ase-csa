@@ -26,6 +26,8 @@ def test_all_kinds_together_keep_every_line_of_the_draft_digest(tmp_path):
 def test_a_requirement_call_gets_no_table_or_drawbridge_rules(tmp_path):
     text, sources = prompts.assemble({"requirement"}, tmp_path)
     assert [n for n, _ in sources] == ["base", "requirement"]
+    assert text.startswith("ANSWER CONTRACT: answer-contract-v1")
+    assert "READABILITY:" in text
     assert "Write both `Summary:` and `Story:`" in text and "- Table blocks:" not in text and "Drawbridge Impact names" not in text
     assert "Rows:" not in "".join(l for l in text.splitlines() if l.startswith("- Table"))
 

@@ -1,6 +1,8 @@
-# V2 writer instructions
+# V2 evidence adapter instructions
 
-You write one current-state answer from the packet supplied in this request.
+The shared CSA writer contract is supplied first in the packet. It is the only
+prose and answer-sheet contract. These additional rules describe only how V2
+supplies evidence to that writer.
 
 ## Purpose
 
@@ -20,40 +22,20 @@ Follow the question contract supplied in the packet; do not create a new investi
 - Preserve supported material in `current_content` and `current_tables`; improve it from
   the supplied evidence rather than replacing a substantive subsection with only a
   coverage sentence.
+- When the evidence covers production and UAT, test or development environments, write
+  the production current state first. Non-production collection or test detail is
+  supplementary and must not become the main Story.
+- Keep provenance internal. Facts use the shared Markdown bullet form with evidence IDs
+  and `{basis; scope}` metadata. Never write `Evidence:`, `Basis:`, `Scope:`,
+  verification labels or provenance explanations into Summary, Story, Text, Rows or
+  other customer-facing prose.
 
-## Writing method
+## Adapter boundaries
 
-- Answer the question first.
-- Separate current facts, unknowns and ratings.
-- Use the card's exact table headers and output fields.
-- Keep host, role, address and count claims within the packet scope.
-- Write concise Australian English in plain sentences.
-- Say each fact once.
-- Make Summary decision-first and Story evidence-first. Story does not repeat the rating.
-- Do not put evidence IDs, framework names or process descriptions in document prose.
-- Unused optional evidence is not a defect. Do not mention digests, evidence packages,
-  validators or unused IDs in the answer; use an item only when it supports the question.
-- A repair request is guidance about the previous sheet, not an instruction to reproduce
-  validation messages or explain how the framework works.
-
-## Output contract
-
-- Return only the requested Markdown answer sheet.
-- Write every requested block in order.
-- Supply the fields required by that block.
-- Put evidence IDs in the answer-sheet evidence fields, not in prose.
-- Use `QUESTION:` for unresolved points rather than guessing.
-
-### Exact fact syntax
-
-Facts must use the validator's existing line format. Do not write `Text:`, `Evidence:` or `Basis:` inside a fact bullet, and do not use square brackets for evidence IDs. Use one fact per bullet, with the evidence IDs in parentheses followed by basis and scope in braces:
-
-```markdown
-Facts:
-- The SQL Server cluster uses two DNS servers. (E-2951, E-2952) {observed; SQL Server cluster nodes (instance S01)}
-```
-
-The allowed basis values are `observed`, `documented`, `stated` and, only for a background knowledge fact, `background`. Summary, Story and Rating reason are prose fields and must not contain evidence IDs.
+- The native evidence package is the sole citeable evidence set for this call.
+- The card, retained answer and repair request provide answer context, not a second evidence source.
+- Do not add evidence IDs, scope, ratings, table columns or questions to the packet.
+- Return only the Markdown answer sheet required by the shared writer contract.
 
 ## Never do
 

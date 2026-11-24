@@ -1,8 +1,9 @@
-"""The separate V2 simple-writer packet and prompt.
+"""The V2 evidence adapter for the shared CSA writer contract.
 
-This module deliberately does not import the legacy agent definitions or prompt
+This module deliberately does not import legacy agent definitions or prompt
 digests. It turns the already-built card and native evidence package into one
-stable model-facing packet. The validator remains outside this module.
+stable model-facing packet. It does not define a second prose contract: the
+validator and the shared answer contract remain outside this adapter.
 """
 from __future__ import annotations
 
@@ -59,6 +60,13 @@ def _card_view(card: dict) -> dict:
             if isinstance(item, dict) and (not qids or str(item.get("question")) in qids)]
     if keep:
         view["keep"] = without_evidence_ids(keep)
+    from csa_docx.answer_sheet import environment_priority_questions
+    priority_blocks = environment_priority_questions(card)
+    if priority_blocks:
+        view["writing_priorities"] = {
+            "production_first": priority_blocks,
+            "instruction": "For these blocks, write production current state first. Treat UAT, test and development evidence as supplementary and do not let it replace production coverage.",
+        }
     return view
 
 
@@ -205,7 +213,9 @@ def build_packet(*, project: str, subsection: str, card: dict,
         "packet_version": VERSION,
         "project": project,
         "subsection": subsection,
-        "instructions": INSTRUCTIONS.read_text(encoding="utf-8"),
+        # V2 changes only the evidence adapter.  The model receives the exact
+        # same writer contract as the legacy route, followed by V2 packet rules.
+        "instructions": _shared_writer_contract() + "\n" + INSTRUCTIONS.read_text(encoding="utf-8"),
         "output_contract": output_contract,
         "card": _card_view(card),
         # This is the single citeable evidence set. The validator reads the
@@ -216,6 +226,11 @@ def build_packet(*, project: str, subsection: str, card: dict,
     }
     body["packet_hash"] = hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()[:16]
     return body
+
+
+def _shared_writer_contract() -> str:
+    from csa_docx import answer_contract
+    return answer_contract.render()
 
 
 def render_prompt(packet: dict, *, card_path: str, sheet_path: str,
@@ -230,7 +245,8 @@ def render_prompt(packet: dict, *, card_path: str, sheet_path: str,
                    "Do not use tools for investigation or to read any other file.\n"
                    if allow_output_tool else
                    "Do not call tools or read files. Return the final Markdown answer in your response.\n")
-    return ("Act as the V2 Simple Writer. The packet below is complete. Do not load legacy agent files, "
+    return ("Act as the CSA Writer. The packet below is complete. V2 supplies only the evidence adapter; "
+            "use the shared writer contract in the packet. Do not load legacy agent files, "
             "skills, prompts or source files.\n" + output_rule + "\n"
             f"CARD_PATH={card_path}\nSHEET_PATH={sheet_path}\n"
             "V2_WRITER_PACKET (JSON):\n" + payload + "\n")

@@ -2,15 +2,30 @@ project:
   assessment_name: "Traction Scada Current State Assessment"
   assessment_type: "Current State Assessment"
   program: ""
-  environment: ""
+  environment: "Brisbane, Mackay and Rockhampton; IT and OT supporting services"
   application: "Traction Scada"
-  organisation: ""
+  organisation: "Queensland Rail"
   as_of_date: ""
-  scope_in: []
-  scope_out: []
-  authoritative_sources: []
-  terminology: {}
-  known_constraints: []
+  scope_in:
+    - "Traction SCADA production, secondary, UAT, education, operations and management servers"
+    - "Traction ICCP production and UAT servers"
+    - "Traction SCADA operator, ViewX and ClearSCADA kiosk workstations"
+    - "Evidence-backed IT and OT enabling services and external connections supporting Traction SCADA"
+  scope_out:
+    - "RMS, ProxyPro and UTC application captures unless explicitly identified as a Traction dependency"
+    - "Unverified assets or relationships not supported by the Traction evidence set"
+  authoritative_sources:
+    - "Traction Scada/Discovery/Traction Power SCADA Inventory.xlsx"
+    - "Traction Scada/Discovery/Discovery_Windows_Controlled_TractionSCADA_AllServers_v2.ps1.txt"
+    - "Traction Scada/Discovery/TractionSCADA_discovery_*"
+    - "Traction Scada/Discovery/TractionICCP_discovery_*"
+  terminology:
+    SCADA: "Supervisory Control and Data Acquisition"
+    ICCP: "Inter-Control Center Communications Protocol"
+    UAT: "user acceptance testing"
+  known_constraints:
+    - "The inventory and discovery records must not be presented as a complete maintained register unless the evidence establishes completeness, ownership and maintenance."
+    - "Administrative collection membership is not runtime dependency evidence by itself."
   stakeholders: []
   required_deliverables: ["detailed_current_state_assessment", "consumable_summary"]
 application_skills: []

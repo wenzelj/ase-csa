@@ -1861,9 +1861,10 @@ def cmd_browse(a):
         die(f"evidence workspace frontend is not built; run `npm install && npm run build` in {app_dir / 'frontend'}")
     aliases = {"iamps-08": "iamps", "iamps": "iamps", "utcdtc": "utcdtc",
                "tetra-reveloc": "tetra", "tetra": "tetra"}
-    selected = aliases.get(p["key"])
-    if not selected:
-        die(f"project {p['key']!r} is not exposed in the evidence workspace")
+    # Keep stable display aliases for the original applications, but pass every
+    # registered project key through directly. New Application registration
+    # should make a project browserable without a code change here.
+    selected = aliases.get(p["key"], p["key"])
     command = [sys.executable, "-m", "backend.server",
                "--project", selected, "--port", str(a.port), "--agents-dir", str(AGENTS_DIR)]
     if a.no_open:
@@ -2593,7 +2594,7 @@ def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None,
     simple_v2 = bool(answer_workspace and Path(str(p.get("work_dir", ""))).name == "csa-work-v2"
                     and writer_mode == "simple")
     if simple_v2:
-        lines = ["Act as the V2 Simple Writer.",
+        lines = ["Act as the CSA Writer. V2 supplies the evidence adapter only.",
                  f"PROJECT={p.get('label')} ({p['key']})", "WORKSPACE=."]
     elif answer_workspace or (inline and r.get("verb") == "improve"):
         values.pop("SOURCE_SET", None)
@@ -2726,6 +2727,12 @@ def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None,
                 lines.append("\n## Bounded answer context\n\n" + answer_contract.render())
                 lines.append("BLOCK OBLIGATIONS (JSON):\n" + compact)
                 lines.append(f"CONTEXT_VERSION={answer_contract.VERSION} CONTEXT_BYTES={len(compact.encode('utf-8'))}")
+                from csa_docx.answer_sheet import environment_priority_questions
+                priority_blocks = environment_priority_questions(card_data)
+                if priority_blocks:
+                    lines.append("\nWRITING PRIORITY (before returning SHEET): For block(s) " + ", ".join(priority_blocks) +
+                                 ", write production current state first. Treat UAT, test and development evidence as supplementary; "
+                                 "do not let it replace production coverage.")
                 package = card_data.get("package")
                 if isinstance(package, dict) and package.get("context") == "v2-native":
                     package_json = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -2816,8 +2823,15 @@ def answer_profile(cli: str | None = None) -> dict:
 
 
 def v2_advisory_mode(p: dict, writer_mode: str) -> bool:
-    """V2 Simple Writer writes through validation findings for next-run repair."""
-    return local_path(p["work_dir"]).name == "csa-work-v2" and writer_mode == "simple"
+    """Whether V2 may leave validator failures for a later run.
+
+    V2 answers are customer-bound content.  Leaving a failed sheet in an
+    advisory lane allowed malformed summaries, repeated story text and missing
+    rows to reach the answer artefact without giving the configured writer a
+    chance to repair them.  Keep the helper for compatibility with callers,
+    but make the acceptance gate strict for every V2 writer mode.
+    """
+    return False
 
 
 def v2_answer_package(p: dict, number: str, card_path: Path) -> dict | None:
@@ -2887,8 +2901,27 @@ def v2_answer_package(p: dict, number: str, card_path: Path) -> dict | None:
             source_terms.append(source_base)
             if source_base.casefold().endswith("y"):
                 source_terms.append(source_base[:-1] + "ies")
+        # The requirement question is deliberately plain-language and does not
+        # contain all of the technical vocabulary used by the Discovery rows.
+        # Add the selected topic-frame search terms to the bounded native
+        # package as well.  Without this, Storage & Data Transfer was routed
+        # mainly from the legacy card IDs, which left production flow, share
+        # and transfer-control evidence out of the package even when it was in
+        # the V2 store.  The package remains bounded and application-scoped.
+        frame_terms = []
+        try:
+            from csa_docx import topic_frames as _tf
+            frame = _tf.frame_for(title) or {}
+            for slot in frame.get("slots", []):
+                for value in (slot.get("search", []) or []) + (slot.get("look_for", []) or []):
+                    value = str(value).strip()
+                    if value and value.casefold() not in {x.casefold() for x in frame_terms}:
+                        frame_terms.append(value)
+        except Exception:
+            frame_terms = []
+        package_terms = [question] + frame_terms
         pkg = _se.build_package(db, subsection_key=key, application_key=str(p["key"]),
-                                question=question, terms=[question], source_terms=source_terms,
+                                question=question, terms=package_terms, source_terms=source_terms,
                                 contract=contract, evidence_ids=sorted(requested_ids))
         import hashlib
         import json as _json
@@ -3556,7 +3589,7 @@ def project_cutover_gate(p: dict) -> dict:
     checks["sources"] = False
     checks["provenance"] = False
     checks["scope"] = False
-    scope_warning = False
+    checks["v2_acceptance"] = False
     if db.is_file() and checks["schema"]:
         import sqlite3
         try:
@@ -3581,34 +3614,48 @@ def project_cutover_gate(p: dict) -> dict:
         except (OSError, ValueError, AttributeError):
             return False
 
-    scope_review = acceptance / "scope-review.json"
-    try:
-        scope_payload = json.loads(scope_review.read_text(encoding="utf-8"))
-        scope_provisional = (
-            scope_payload.get("status") == "PROVISIONAL"
-            and bool(scope_payload.get("recorded_at"))
-            and bool(scope_payload.get("reviewer"))
-            and bool(scope_payload.get("decision"))
-            and bool(scope_payload.get("store_revision"))
-            and isinstance(scope_payload.get("exceptions"), list)
-        )
-    except (OSError, ValueError, AttributeError):
-        scope_provisional = False
-    if scope_provisional and not checks["scope"]:
-        checks["scope"] = True
-        scope_warning = True
-
     checks["dual_run"] = accepted("dual-run.json")
     checks["draft_lane"] = accepted("draft-lane.json")
+
+    # The shallow checks above are useful diagnostics, but they are not sufficient
+    # to select the native writer.  In particular, source_title presence is not
+    # recorded provenance, and an accepted scope row is not proof that a fresh
+    # scope rebuild agrees with the store.  Reuse the read-only V2 acceptance gate
+    # so a project cannot be native-ready here while `csa v2 acceptance` says it is
+    # not ready.  The native audit is deliberately not a cutover prerequisite:
+    # it is produced by the first successful native answer validation and is
+    # required later by the retirement/finalisation gate.
+    acceptance_result = {}
+    try:
+        acceptance_result = _v2_acceptance(p, work, str(p.get("application") or p.get("key") or ""))
+        checks["v2_acceptance"] = acceptance_result.get("status") == "OK"
+        provenance = acceptance_result.get("provenance") or {}
+        checks["provenance"] = checks["provenance"] and (
+            provenance.get("checked", 0) > 0
+            and provenance.get("canonical", 0) == provenance.get("checked", 0)
+            and provenance.get("ambiguous", 0) == 0
+            and provenance.get("unresolved", 0) == 0
+            # The provenance table may retain a record for an evidence row that
+            # was subsequently rejected; every currently active row must still
+            # have a canonical recorded row.
+            and provenance.get("recorded_rows", 0) >= provenance.get("checked", 0)
+        )
+        checks["scope"] = checks["scope"] and all(
+            item.get("ok") for item in acceptance_result.get("checks", [])
+            if item.get("check") == "stored scope equals a scope rebuild from V2 records"
+        )
+    except Exception as exc:
+        acceptance_result = {"status": "ERROR", "error": str(exc)}
+        checks["v2_acceptance"] = False
+
     ready = all(checks.values())
     warnings = []
-    if scope_warning:
-        warnings.append("scope is provisional; recorded exceptions must be re-reviewed when newer evidence is available")
     return {
         "status": "READY_WITH_WARNINGS" if ready and warnings else ("READY" if ready else "BLOCKED"),
         "project": p.get("key", ""),
         "route": "v2-native" if ready else "v2-compatibility-adapter",
         "checks": checks,
+        "acceptance": acceptance_result,
         "rollback": {"route": "v2-compatibility", "required": True,
                       "snapshot": str(acceptance / "legacy-snapshot.json")},
         "warnings": warnings,
@@ -4246,16 +4293,35 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
                              "The answer is being written; validation findings are recorded as feedback for the next run. "
                              + ("Open checks: " + ", ".join(codes) if codes else "Open advisory checks remain."))
         print(f"{C['y']}V2 advisory validation: {res2.get('errors', 0)} blocking finding(s) recorded; "
-              f"writing the sheet and leaving the failed blocks for the next run.{C['0']}")
+              f"the sheet will not be rendered or written until those findings are fixed.{C['0']}")
+        previous_sheet = sheet.with_suffix(".prev.md")
+        if previous_sheet.is_file():
+            failed_sheet = sheet.with_suffix(".failed.md")
+            try:
+                shutil.copyfile(sheet, failed_sheet)
+                shutil.copyfile(previous_sheet, sheet)
+                print(f"{C['y']}Restored {sheet.name} from the last successful candidate; "
+                      f"the rejected output is retained in {failed_sheet.name}.{C['0']}")
+            except OSError as exc:
+                print(f"{C['y']}Could not restore the last successful answer sheet: {exc}{C['0']}", file=sys.stderr)
+        _record_author_run(p, [number], cards=True, sheet_status=res2.get("status"), search_round=searched,
+                           fix_round=fixes, **timing)
         if draft:
-            _rating_pass(work, cards, key, sheet, card_json, selected_cli)
+            draft_run("FAILED", ", ".join(codes) or "validation findings", "VALIDATING",
+                      answer_blocks_failing(res2) - {"*"}, terminal=True,
+                      model=repair_cli_override or getattr(a, "cli", None) or settings().get("default_cli", ""))
+        die("NOT APPLIED: the V2 answer sheet failed validation; rendering and document writing were blocked. "
+            f"Details: {cards / (key + '.RESULT.md')}")
     previous_signature: tuple[tuple[str, str, str], ...] | None = None
     while res2.get("status") != "OK" and not advisory_v2:
         keep_wip(res2)                  # whatever happens next, this sheet is not thrown away
         no_sheet = any(f.get("code") == "NO_SHEET" for f in res2.get("findings", []))
         bad = answer_blocks_failing(res2)
         signature = error_signature(res2)
-        fallback = str(settings().get("answer_repair_cli", "") or "").strip()
+        # A repair must stay on the selected route for V2.  The historical Evo
+        # fallback is an unattended runner and is not appropriate for an
+        # interactive Codex answer run.
+        fallback = "" if work.name == "csa-work-v2" else str(settings().get("answer_repair_cli", "") or "").strip()
         current = (repair_cli_override or getattr(a, "cli", None) or os.environ.get("CSA_CLI") or task_cli(verb)
                    or settings().get("default_cli", "codex"))
         switch_to, stop_repeating = repeated_repair_action(signature, previous_signature, current, fallback,
@@ -4316,6 +4382,18 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
         else:
             for f in res2.get("findings", []):
                 print(f"  {f['level']} {f['code']} {f.get('question') or ''}: {f['message']}", file=sys.stderr)
+            # Never leave a failed model candidate as the live answer sheet when
+            # the previous sheet is known to be the last successful candidate.
+            # The failed output remains available as *.failed.md for diagnosis,
+            # while the next run resumes from the last usable answer.
+            previous_sheet = sheet.with_suffix(".prev.md")
+            if previous_sheet.is_file():
+                try:
+                    shutil.copyfile(previous_sheet, sheet)
+                    print(f"{C['y']}Restored {sheet.name} from the last successful candidate; "
+                          f"the rejected model output remains in {sheet.with_suffix('.failed.md').name}.{C['0']}")
+                except OSError as exc:
+                    print(f"{C['y']}Could not restore the last successful answer sheet: {exc}{C['0']}", file=sys.stderr)
             _record_author_run(p, [number], cards=True, sheet_status=res2.get("status"), search_round=searched, fix_round=fixes, **timing)
             if draft:
                 codes = sorted({f["code"] for f in res2.get("findings", []) if f.get("level") == "ERROR"})

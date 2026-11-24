@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -97,6 +98,26 @@ def test_snapshot_marks_answered_stale_and_open(tmp_path, monkeypatch):
     assert rows["DNS"]["state"] == "not-answered"
     assert snap["changes"]["rows"][0]["subsection"] == "3.4 Time (TIME)"
     assert snap["open_questions"]["total"] == 2 and snap["stage"] == "draft"
+
+
+def test_snapshot_uses_answer_sheet_time_after_answer_again(tmp_path, monkeypatch):
+    work = tmp_path / "csa-work"
+    cards = work / "cards"
+    cards.mkdir(parents=True)
+    manifest = cards / "TIME.manifest.json"
+    manifest.write_text("{}")
+    answer = cards / "TIME.answer.md"
+    answer.write_text("## B1\nUnknown: a\n")
+    answer_time = answer.stat().st_mtime
+
+    class Result:
+        parsed = {"nodes": [{"number": "3.4", "key": "TIME", "kind": "requirement-block", "title": "Time"}]}
+        stderr = ""
+
+    monkeypatch.setattr(commands, "execute", lambda *a, **k: Result())
+    row = draft_workflow.snapshot(AGENTS, {"key": "p", "work_dir": str(work)})["sections"][0]
+    assert row["answered_at"] is not None
+    assert row["answered_at"].startswith(datetime.fromtimestamp(answer_time, timezone.utc).isoformat()[:19])
 
 
 def test_snapshot_carries_the_rating_history_and_the_blocks_that_got_worse(tmp_path, monkeypatch):

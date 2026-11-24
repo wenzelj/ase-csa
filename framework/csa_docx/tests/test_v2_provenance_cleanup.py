@@ -56,6 +56,8 @@ def test_resolver_matches_only_what_is_unique():
     assert resolve_source("legacy/Asset Inventory.xlsx", INDEXED)["paths"] == ["docs/Asset Inventory.xlsx"]
     assert resolve_source("APP_discovery_HOSTB_20260101T000000Z: 03_time_status.txt (line 4)", INDEXED)["paths"] == [
         f"{CAPTURE_B}/03_time_status.txt"]
+    assert resolve_source("Discovery/APP_discovery_HOSTB_20260101T000000Z: 03_time_status.txt", INDEXED)["paths"] == [
+        f"{CAPTURE_B}/03_time_status.txt"]
     ambiguous = resolve_source("20_listening_ports.txt", INDEXED)
     assert ambiguous["state"] == "ambiguous" and ambiguous["paths"] == [] and len(ambiguous["candidates"]) == 2
     assert resolve_source("legacy/never-indexed.docx", INDEXED)["state"] == "unresolved"

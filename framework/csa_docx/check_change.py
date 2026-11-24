@@ -269,6 +269,11 @@ def hygiene_findings(records) -> list[dict]:
     out = []
     for r in records:
         t = r.text or ""
+        from csa_docx.answer_sheet import has_document_metadata
+        if has_document_metadata(t):
+            out.append(finding("ERROR", "INTERNAL_METADATA_IN_TEXT",
+                               "framework evidence metadata (basis, scope, status or provenance) in document Text; keep it in Facts/audit only",
+                               r.edit_id))
         if EID_RE.search(t):
             out.append(finding("ERROR", "EID_IN_TEXT", "evidence ID in Text; it belongs in Why only", r.edit_id))
         if STABLE_ID_RE.search(t):

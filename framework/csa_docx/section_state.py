@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +15,27 @@ def _read(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _answer_sheet_changed(cards: Path, key: str, imported: dict[str, Any]) -> bool:
+    """Return true when Draft answer has replaced the imported answer baseline."""
+    recorded = str((imported.get("provenance") or {}).get("answer_sheet_hash") or "")
+    if not recorded:
+        return False  # Older imports have no hash, so retain their explicit state.
+    sheet = cards / f"{key}.answer.md"
+    if not sheet.is_file():
+        return False
+    actual = "sha256:" + hashlib.sha256(sheet.read_bytes()).hexdigest()
+    return actual != recorded
+
+
 def project(work_dir: Path | str, key: str, *, legacy_state: str | None = None) -> dict[str, Any]:
     """Return one additive state projection without changing legacy fields."""
     cards = Path(work_dir) / "cards"
     imported = _read(cards / f"{key}.IMPORT.json")
     manifest = _read(cards / f"{key}.manifest.json")
+    if imported and _answer_sheet_changed(cards, key, imported):
+        # The import record remains useful history, but it must not keep a newly
+        # generated Draft answer labelled as an imported baseline.
+        imported = None
     if imported:
         state = str(imported.get("state") or "not-answered")
         outcome = str(imported.get("outcome") or "")
