@@ -267,7 +267,7 @@ HARD_CODES = {"CROSS_PROJECT_ONLY", "NOTE_TOO_LONG", "NOTE_NONE_AND_TEXT", "NOTE
               "STORY_NO_EVIDENCE_PATH", "STORY_STARTS_WITH_RATING", "STORY_RESTATES_RATING", "STORY_AND_TEXT",
               "STORY_SENTENCE_LONG", "STORY_LABEL", "STORY_PHRASE_REPEAT", "STORY_NOT_PARAGRAPHED", "STORY_SAME_OPENING",
               "SETTING_NOT_STATED", "TERM_NOT_EXPLAINED", "ROWS_DROPPED", "UNIVERSAL_CLAIM", "PROSE_NAME_UNSUPPORTED",
-              "ADDRESS_NOT_IN_EVIDENCE", "ENVIRONMENT_COVERAGE"}
+              "ADDRESS_NOT_IN_EVIDENCE", "CUSTOMER_METADATA", "ENVIRONMENT_COVERAGE"}
 
 #: Relaxed draft lane (cli.yaml draft_strictness: relaxed, the default for csa answer): the answer's job is to answer the
 #: question from the evidence, so only what makes it wrong or unusable stops it: evidence it cannot cite, a missing or
@@ -282,7 +282,7 @@ RELAXED_HARD = {"CROSS_PROJECT_ONLY", "QUESTION_MISSING", "EMPTY_ANSWER", "FACT_
                 "STORY_NO_EVIDENCE_PATH", "STORY_STARTS_WITH_RATING", "STORY_RESTATES_RATING",
                 "STORY_SENTENCE_LONG", "STORY_LABEL", "STORY_PHRASE_REPEAT", "STORY_NOT_PARAGRAPHED", "STORY_SAME_OPENING",
               "SETTING_NOT_STATED", "TERM_NOT_EXPLAINED", "ROWS_DROPPED", "UNIVERSAL_CLAIM", "PROSE_NAME_UNSUPPORTED", "ADDRESS_NOT_IN_EVIDENCE",
-                "SHARE_ACCESS_MISMATCH", "NAME_NOT_RECORDED", "UNNAMED_PEER", "DUPLICATE_BULLET", "OUT_OF_SCOPE", "REPEATS_TABLE", "ACRONYM_EXPANSION", "REGISTER_ROW_MISSING", "REGISTER_HOST_WRONG", "REGISTER_HOST_MISSING", "TEXT_TOO_LONG", "ENVIRONMENT_COVERAGE"}
+                "SHARE_ACCESS_MISMATCH", "NAME_NOT_RECORDED", "UNNAMED_PEER", "DUPLICATE_BULLET", "OUT_OF_SCOPE", "REPEATS_TABLE", "ACRONYM_EXPANSION", "REGISTER_ROW_MISSING", "REGISTER_HOST_WRONG", "REGISTER_HOST_MISSING", "TEXT_TOO_LONG", "CUSTOMER_METADATA", "ENVIRONMENT_COVERAGE"}
 #: Structural failures (kept for callers classifying diagnostics). Every remaining
 #: ERROR blocks document application after repair, including errors outside this set.
 FATAL_CODES = {"NO_SHEET", "QUESTION_MISSING", "EMPTY_ANSWER", "FACT_NO_EVIDENCE", "UNKNOWN_EVIDENCE", "RATING_INVALID",
@@ -1713,8 +1713,18 @@ def environment_coverage_checks(sheet: dict[str, dict], card: dict) -> list[dict
         # actually present in the prose being checked.
         if not _NONPRODUCTION_ENV.search(prose):
             continue
-        first_prod = _PRODUCTION_ENV.search(prose).start()
-        first_nonprod = _NONPRODUCTION_ENV.search(prose).start()
+        # Summary is already required to lead with the decision.  Check the
+        # Story independently as well, otherwise a production-first Summary
+        # can mask a Story that opens with UAT and only mentions production at
+        # the end.
+        story = str(b.get("story") or b.get("text") or "")
+        story_prod = _PRODUCTION_ENV.search(story)
+        story_nonprod = _NONPRODUCTION_ENV.search(story)
+        first_prod = (story_prod or _PRODUCTION_ENV.search(prose)).start()
+        first_nonprod = (story_nonprod or _NONPRODUCTION_ENV.search(prose)).start()
+        if story_prod and story_nonprod:
+            first_prod = story_prod.start()
+            first_nonprod = story_nonprod.start()
         if first_nonprod < first_prod:
             out.append(_f("ERROR", "ENVIRONMENT_COVERAGE", qid,
                           "production must be stated before UAT, test or development detail when both environments are evidenced"))
@@ -2753,10 +2763,15 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
                                        "write two sentences, or join the parts with a comma and 'and' or 'but'"))
                     break
         # nothing about the framework's own search may reach the document, whatever the question kind
-        prose = [("Summary", b.get("summary") or ""), ("Text", b.get("text") or "")] + [("fact", f["text"]) for f in b["facts"]] + \
+        prose = [("Summary", b.get("summary") or ""), ("Story", b.get("story") or ""),
+                 ("Text", b.get("text") or "")] + [("fact", f["text"]) for f in b["facts"]] + \
                 [("bullet", x) for x in b["bullets"]] + [("unknown", u) for u in b["unknown"]] + \
                 [("row", " | ".join(c)) for c in b["rows"]]
         for where, s_ in prose:
+            if where not in ("fact", "row") and has_document_metadata(s_):
+                findings.append(_f("ERROR", "CUSTOMER_METADATA", qid,
+                                   f"{where} contains framework provenance metadata; keep basis, scope and evidence IDs in audit fields only: {s_[:90]}"))
+                break
             m = _PROCESS_WORDING.search(s_ or "")
             if m:
                 findings.append(_f("ERROR", "PROCESS_AS_SUBJECT", qid,
@@ -3169,6 +3184,15 @@ def render_records(sheet: dict[str, dict], card: dict, node: dict, section: str,
         nonlocal n
         eid = f"S{section}-E{n}"
         n += 1
+        # ``facts`` are intentionally retained as internal audit material, but
+        # ``text`` is customer-bound prose.  Enforce the boundary at the single
+        # record-construction point so a new metadata spelling cannot leak into
+        # a change record/DOCX even when a writer bypasses an earlier validator.
+        if text and has_document_metadata(text):
+            cleaned = no_ids(text)
+            if has_document_metadata(cleaned):
+                raise ValueError(f"{eid}: customer prose still contains framework metadata after sanitisation")
+            text = cleaned
         fl = "\n".join(facts) if facts else "- (no facts: see Why)"
         body = ("" if do == "Delete" else "**Text:**\n\n" + "\n".join("> " + x for x in text.splitlines()) + "\n\n")
         recs.append(f"### {eid} - {title}\n\n**Where:** `{where}` -- currently: \"{_quote(current)}\"\n\n**Do:** {do}\n\n"

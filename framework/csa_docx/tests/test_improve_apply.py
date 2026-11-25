@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from csa_docx.improve_lane import apply_proposal
+from csa_docx import improve_apply
 
 
 def context_for(path: Path):
@@ -54,3 +55,17 @@ def test_rating_input_includes_answer_sheet_traceability_without_requiring_docx_
     assert "ANSWER-SHEET TRACEABILITY" in text
     assert "E-004" in text
     assert "must not be recommended as a document-text edit" in text
+
+
+def test_apply_hydrates_verified_proposal_ids_missing_from_context(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "evidence-matrix.csv").write_text("evidence_id\nE-3093\n", encoding="utf-8")
+    monkeypatch.setattr(improve_apply.evidence_live, "get_verified_evidence",
+                        lambda matrix: [{"evidence_id": "E-3093", "claim": "Verified ClearSCADA evidence"}])
+    context = {"supporting_evidence_ids": [], "subsection_data": {"available_evidence_ids": []}}
+    proposal = {"evidence_ids": ["E-3093"], "edits": []}
+    hydrated = improve_apply.hydrate_context_evidence(work, context, proposal)
+    assert "E-3093" in hydrated["supporting_evidence_ids"]
+    assert "E-3093" in hydrated["subsection_data"]["available_evidence_ids"]
+    assert hydrated["subsection_data"]["available_evidence"][0]["evidence_id"] == "E-3093"

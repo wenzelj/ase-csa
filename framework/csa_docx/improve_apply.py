@@ -6,11 +6,71 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from . import improve_context, improve_lane, improve_state, rating_pass
+from . import evidence_live, improve_context, improve_lane, improve_state, rating_pass
 
 
 def _json(path: Path):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def _proposal_evidence_ids(proposal: dict[str, Any]) -> set[str]:
+    ids = {str(value).upper() for value in proposal.get("evidence_ids", []) if value}
+    for edit in proposal.get("edits", []) or []:
+        ids.update(str(value).upper() for value in edit.get("evidence_ids", []) if value)
+    return ids
+
+
+def hydrate_context_evidence(work: Path, context: dict[str, Any], proposal: dict[str, Any]) -> dict[str, Any]:
+    """Add proposal-cited, verified matrix rows to the transient Improve context.
+
+    Improve context is deliberately bounded, but a proposal may cite a verified
+    row found during a later gap search or another live evidence route. Apply
+    resolves those IDs from the project matrix before rejecting the proposal as
+    outside the originally assembled context. Unverified or unknown IDs remain
+    errors; this never turns an arbitrary ID into evidence.
+    """
+    matrix = Path(work) / "evidence-matrix.csv"
+    cited = _proposal_evidence_ids(proposal)
+    # V2 projects store live evidence in csa.sqlite; evidence_live resolves
+    # that database from the matrix path even when the legacy CSV is absent.
+    if not cited:
+        return context
+    available = set(str(value).upper() for value in context.get("supporting_evidence_ids", []) if value)
+    subsection = context.get("subsection_data") or {}
+    available.update(str(value).upper() for value in subsection.get("available_evidence_ids", []) if value)
+    for key in ("new_evidence", "related_evidence"):
+        for row in context.get(key) or []:
+            if isinstance(row, dict) and row.get("evidence_id"):
+                available.add(str(row["evidence_id"]).upper())
+    missing = cited - available
+    if not missing:
+        return context
+    rows = {str(row.get("evidence_id") or "").upper(): row
+            for row in evidence_live.get_verified_evidence(matrix)
+            if row.get("evidence_id")}
+    additions = [rows[eid] for eid in sorted(missing) if eid in rows]
+    if not additions:
+        return context
+    refreshed = dict(context)
+    refreshed["supporting_evidence_ids"] = sorted(available | {str(row["evidence_id"]).upper() for row in additions})
+    related = list(refreshed.get("related_evidence") or [])
+    known_related = {str(row.get("evidence_id") or "").upper() for row in related if isinstance(row, dict)}
+    related.extend(row for row in additions
+                   if str(row.get("evidence_id") or "").upper() not in known_related)
+    refreshed["related_evidence"] = related
+    packed = dict(subsection)
+    packed["available_evidence_ids"] = sorted(
+        set(str(value).upper() for value in packed.get("available_evidence_ids", []) if value)
+        | {str(row["evidence_id"]).upper() for row in additions}
+    )
+    packed_rows = list(packed.get("available_evidence") or [])
+    known_rows = {str(row.get("evidence_id") or row.get("id") or "").upper()
+                  for row in packed_rows if isinstance(row, dict)}
+    packed_rows.extend(row for row in additions
+                       if str(row.get("evidence_id") or "").upper() not in known_rows)
+    packed["available_evidence"] = packed_rows
+    refreshed["subsection_data"] = packed
+    return refreshed
 
 
 def rating_summary(work, key, document):
@@ -123,6 +183,7 @@ def apply_saved(work: Path, key: str, document: Path, model_template, *, cli=Non
     proposal = improve_state.read_proposal(root, key)
     if not context or not proposal:
         return {"status": "BLOCKED", "errors": ["Improve context and proposal are required"]}
+    context = hydrate_context_evidence(work, context, proposal)
     already_applied = _document_already_contains_proposal(document, context, proposal)
     original_context = context
     original_proposal = proposal

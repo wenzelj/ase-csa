@@ -20,6 +20,12 @@ search the filesystem, or rewrite unchanged content.
 - Use only verified IDs in `subsection_data.available_evidence_ids` (or the other explicitly supplied evidence fields). Unverified candidates are leads only: do not cite them or turn them into current-state claims.
 - Keep evidence IDs in the edit's `evidence_ids` metadata only; never put
   `E-nnn` references into the proposed `after` text.
+- Never emit a changed edit with an empty `evidence_ids` list. The proposal-level
+  `evidence_ids` list does not satisfy this requirement: every non-`keep` edit
+  must carry its own verified IDs. If the proposed wording is only an
+  unsupported owner attribution, unresolved question, or correction that has
+  no supplied verified evidence, omit the edit and record the recommendation
+  in `remaining_questions` instead.
 - Return `status: no_material_change` when no evidence-backed correction is justified.
 - Return `status: blocked` only when no safe edit can be made. If one or more
   blocks have evidence-backed edits but another block is unresolved, return

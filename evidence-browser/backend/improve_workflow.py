@@ -201,6 +201,7 @@ def check_proposal(project: dict[str, str], key: str, proposal: dict[str, Any] |
     proposal = proposal or improve_state.read_proposal(root, key)
     if not context or not proposal:
         return {"valid": False, "errors": ["Improve context and proposal are required"], "section_key": key}
+    context = improve_apply.hydrate_context_evidence(work, context, proposal)
     result = improve_lane.check(proposal, context)
     result["proposal"] = proposal
     return result

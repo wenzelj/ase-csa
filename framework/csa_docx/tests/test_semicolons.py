@@ -62,6 +62,13 @@ def test_inline_basis_and_scope_are_internal_metadata_only():
     assert not A.has_document_metadata("Plain CSA fact about the application.")
 
 
+def test_all_supported_brace_markers_are_removed_from_customer_prose():
+    for marker in ("documented", "observed", "stated", "conflicting", "inferred", "not_found", "unconfirmed"):
+        text = f"The application is described in the supplied sources. {{{marker}; internal scope note}}"
+        cleaned = A.no_ids(text)
+        assert not A.has_document_metadata(cleaned), (marker, cleaned)
+
+
 def test_legacy_square_bracket_provenance_is_parsed_and_normalised():
     sheet = A.parse(
         "## B1 DNS\nFacts:\n"

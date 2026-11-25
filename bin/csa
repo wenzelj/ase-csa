@@ -2852,12 +2852,17 @@ def v2_answer_package(p: dict, number: str, card_path: Path) -> dict | None:
         from csa_docx import v2_access
         from csa_docx.v2repo import subsection_contract as _sc
         from csa_docx.v2repo import subsection_evidence as _se
+        from csa_docx.v2repo.evidence_classification import classify_store as _classify_store
         db = v2_access.active_db(work)
         if db is None:
             return None
         gaps = v2_access.missing_tables(db)
         if gaps:
             die("missing V2 table(s) " + ", ".join(gaps) + "; no fallback to csa-work/ files")
+        # Intake classification is a pre-write framework step.  Rebuilding it
+        # here makes a fresh answer see newly ingested rows even when their
+        # legacy question/subsection fields are still blank.
+        classification = _classify_store(db, str(p["key"]), commit=True)
         card = json.loads(card_path.with_suffix(".json").read_text(encoding="utf-8"))
         key = str(card.get("key") or number)
         title = str(card.get("title") or card.get("heading") or key)
@@ -2923,6 +2928,7 @@ def v2_answer_package(p: dict, number: str, card_path: Path) -> dict | None:
         pkg = _se.build_package(db, subsection_key=key, application_key=str(p["key"]),
                                 question=question, terms=package_terms, source_terms=source_terms,
                                 contract=contract, evidence_ids=sorted(requested_ids))
+        pkg["classification_run"] = classification
         import hashlib
         import json as _json
         body = {k: v for k, v in pkg.items()
@@ -4186,7 +4192,13 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
                else int(settings().get("answer_fix_rounds", 3) or 3))
     selected_writer_mode = str(getattr(a, "writer_mode", "") or p.get("v2_writer") or "legacy").strip().lower()
     if local_path(p["work_dir"]).name == "csa-work-v2" and selected_writer_mode == "simple":
-        fix_max = 1
+        # Simple V2 answers still pass through the same blocking validator as
+        # every other answer lane.  One repair round is not enough when the
+        # validator reports independent contract failures (for example,
+        # customer metadata plus missing production coverage).  Honour the
+        # configured answer repair budget so the writer can correct each
+        # blocking class before the answer is refused.
+        fix_max = int(settings().get("answer_fix_rounds", 3) or 3)
     cache = {"status": "NONE", "changed": []}
     wip = {"status": "NONE", "changed": [], "failed": []}
     only_blocks = {b.strip().upper() for b in str(getattr(a, "blocks", "") or "").split(",") if b.strip()}
@@ -4875,6 +4887,12 @@ def cmd_v2(a):
         from csa_docx import v2scope
         return print(json.dumps(v2scope.rebuild(p["project_root"], work, a.application_key,
                                                 dry_run=a.dry_run), indent=2)) or 0
+    if a.v2_action == "classify":
+        from csa_docx.v2repo.evidence_classification import classify_store
+        result = classify_store(work / "csa.sqlite", a.application_key or p["key"],
+                                commit=not getattr(a, "dry_run", False))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
     if a.v2_action == "acceptance":
         result = _v2_acceptance(p, work, a.application_key or p["key"])
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -5762,6 +5780,11 @@ def _ingest_v2(p: dict, work: Path, a) -> int:
     s["evidence_verified"] = review["verified"]
     s["evidence_unresolved"] = review["unresolved"]
     print(f"Evidence verification: {review['verified']} promoted; {review['unresolved']} unresolved or not checkable")
+    from csa_docx.v2repo.evidence_classification import classify_store
+    classification = classify_store(work / "csa.sqlite", p["key"], commit=True)
+    s["evidence_classification"] = classification
+    print(f"Evidence classification: {classification['classified']} rows; "
+          f"{classification['environments'].get('production', 0)} production")
     if s["pending_intake_files"]:
         print(f"{C['y']}{s['pending_intake_files']} new or changed document(s) are indexed but not yet recorded as evidence. "
               f"Run `csa -p {p['key']} intake` before relying on the stale-section result.{C['0']}")
@@ -6105,6 +6128,11 @@ def cmd_intake_files(p: dict, a) -> int:
               f"{graph['graph_edge']} graph edge(s)", flush=True)
         print(f"automatic evidence verification: {review['verified']} promoted; "
               f"{review['unresolved']} unresolved or not checkable", flush=True)
+        from csa_docx.v2repo.evidence_classification import classify_store
+        application_key = p["key"]
+        classification = classify_store(v2_dir / "csa.sqlite", application_key, commit=True)
+        print(f"evidence classification: {classification['classified']} rows; "
+              f"{classification['environments'].get('production', 0)} production", flush=True)
         return 0
     finally:
         if quote_index is not None:
@@ -7877,7 +7905,7 @@ def main(argv=None) -> int:
     s = sp("model", cmd_model, help="system model store csa-work/model.sqlite (build | counts | export)")
     s.add_argument("action", nargs="?", default="counts", choices=["build", "counts", "export"])
     s.add_argument("--out", help="export: folder to write into (default csa-work/model-export); never over the sources")
-    s = sp("v2", cmd_v2, help="csa-work-v2 repository operations (export | host | report | cleanup | scope-rebuild | ownership | acceptance)")
+    s = sp("v2", cmd_v2, help="csa-work-v2 repository operations (export | host | report | cleanup | scope-rebuild | classify | ownership | acceptance)")
     v2 = s.add_subparsers(dest="v2_action", required=True)
     e = v2.add_parser("export", help="write a v2 table as CSV")
     e.add_argument("--table", required=True); e.add_argument("--out", required=True)
@@ -7899,6 +7927,9 @@ def main(argv=None) -> int:
     sr = v2.add_parser("scope-rebuild", help="rebuild application scope from V2 ownership, flows, services and evidence")
     sr.add_argument("--application-key", required=True)
     sr.add_argument("--dry-run", action="store_true")
+    cf = v2.add_parser("classify", help="build the canonical deterministic evidence-classification layer")
+    cf.add_argument("--application-key", help="default: the project key")
+    cf.add_argument("--dry-run", action="store_true", help="report classifications without writing")
     ac = v2.add_parser("acceptance", help="read-only V2 acceptance gate: scope, views, graph, intake, leads, provenance")
     ac.add_argument("--application-key", help="default: the project key")
     ow = v2.add_parser("ownership", help="list an application's owned hosts in V2, or record one (--add HOST --source-ref REF)")

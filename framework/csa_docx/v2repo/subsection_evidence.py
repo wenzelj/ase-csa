@@ -30,6 +30,7 @@ from contextlib import closing
 from pathlib import Path
 
 from . import scope as _v2repo_scope
+from . import evidence_classification as _classification
 from .. import v2_access
 
 PACKAGE_VERSION = "v2-subsection-evidence-v1"
@@ -43,6 +44,19 @@ DEFAULT_LIMITS = {
 }
 _EVIDENCE_RANK = {"VERIFIED": 0, "INFERRED": 1, "CONFLICTING": 2, "UNCONFIRMED": 3, "NOT_FOUND": 4}
 _HOST = re.compile(r"\b[A-Z]{3,}\d{2,6}\b")
+
+# Source-level coverage is part of the shared package contract.  Text terms
+# alone are not reliable for discovery captures: a route file may contain only
+# addresses and a database log may contain only process names.  Keep the
+# mapping central so every card gets the same production-aware source slice.
+_TOPIC_SOURCE_PATTERNS = {
+    "GEN": ("Traction Power SCADA Inventory", "host_summary", "Machine Inventory"),
+    "ID": ("auth_configs", "local_groups", "Admin Users", "identity"),
+    "TIME": ("03_time_status", "time_status", "NTP"),
+    "DNS": ("14_resolver", "41_dns_query_tests", "DNS"),
+    "NET": ("10_listeners", "11_ip_route", "20_listening_ports", "21_established_connections", "31_firewall", "firewalld"),
+    "STOR": ("42_local_shares", "63_log_DB", "backup", "scheduled_tasks", "database"),
+}
 
 
 def _norm(s: str) -> str:
@@ -157,6 +171,22 @@ def build_package(db, *, subsection_key: str, application_key: str, question: st
     with closing(v2_access.connection(Path(db))) as con:
         raw_scope = _scope_projection(con, application_key)
         owned_hosts = [str(h).upper() for h in raw_scope.get("owned", [])]
+        # Canonical routing metadata is produced by the intake/classification
+        # step and consumed here by every card.  It prevents the answer lane
+        # from depending on whether an investigator happened to populate the
+        # legacy question column for a row.
+        classification_topics = _classification.topics_for_text(
+            " ".join([subsection_key, area, question, *terms]))
+        classification_available = False
+        classification_counts = {}
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_classification'").fetchone():
+            classification_available = True
+            marks = ",".join("?" for _ in classification_topics)
+            classification_counts = {
+                row["topic"]: row["n"] for row in _row(con,
+                    f"SELECT topic, COUNT(*) AS n FROM evidence_classification WHERE application_key=? AND topic IN ({marks}) GROUP BY topic",
+                    application_key, *classification_topics)
+            }
         # 1. evidence rows matching the subsection contract (question/area/claim), dedup by ID
         candidates = []
         seen_ids: set[str] = set()
@@ -195,6 +225,54 @@ def build_package(db, *, subsection_key: str, application_key: str, question: st
                     continue
                 candidates.append((r, "source-match"))
                 seen_ids.add(r["id"])
+        if classification_available:
+            # Topic routing is the canonical fallback for rows without a
+            # question/subsection tag.  Production rows are required context;
+            # other environments are supporting context and remain bounded.
+            topic_marks = ",".join("?" for _ in classification_topics)
+            classified = _row(con,
+                f"SELECT evidence_id, environment, topic FROM evidence_classification "
+                f"WHERE application_key=? AND topic IN ({topic_marks}) "
+                "AND confidence NOT IN ('ambiguous','conflicting') "
+                "AND environment IN ('production','uat','development','test','shared','unknown') "
+                "ORDER BY CASE environment WHEN 'production' THEN 0 ELSE 1 END, evidence_id",
+                application_key, *classification_topics)
+            class_ids = [r["evidence_id"] for r in classified if r["evidence_id"] not in seen_ids]
+            if class_ids:
+                marks = ",".join("?" for _ in class_ids)
+                for r in _row(con, f"SELECT id, area, question, claim, status, source_title, page_or_location, excerpt, review_state "
+                                  f"FROM evidence WHERE id IN ({marks}) AND (review_state IS NULL OR review_state IN ('proposed','accepted')) ORDER BY id", *class_ids):
+                    if r["id"] in seen_ids:
+                        continue
+                    env = next(x["environment"] for x in classified if x["evidence_id"] == r["id"])
+                    candidates.append((r, "classification-production" if env == "production" else "classification-topic"))
+                    seen_ids.add(r["id"])
+        # A production capture often has technical source text with no topic
+        # vocabulary at all (for example an IP route file contains addresses,
+        # not the words "network segmentation").  Use the owned production
+        # host names plus the topic's source-file map to bring those rows into
+        # the same bounded package.  This is deliberately shared across cards;
+        # it is not a 3.7-specific evidence exception.
+        production_hosts = [h for h in owned_hosts if re.search(r"(?:PRD|PROD)", h, re.I)]
+        production_source_added = 0
+        for pattern in _TOPIC_SOURCE_PATTERNS.get(str(subsection_key).upper(), ()):
+            for host in production_hosts:
+                for r in _row(con, "SELECT id, area, question, claim, status, source_title, page_or_location, "
+                                  "excerpt, review_state FROM evidence WHERE source_title LIKE ? AND source_title LIKE ? "
+                                  "AND (review_state IS NULL OR review_state IN ('proposed','accepted')) ORDER BY id",
+                              f"%{host}%", f"%{pattern}%"):
+                    if r["id"] in seen_ids or host.casefold() not in " ".join(
+                            str(r.get(k) or "") for k in ("claim", "question", "source_title", "excerpt")).casefold():
+                        continue
+                    candidates.append((r, "production-source-match"))
+                    seen_ids.add(r["id"])
+                    production_source_added += 1
+                    if production_source_added >= 24:
+                        break
+                if production_source_added >= 24:
+                    break
+            if production_source_added >= 24:
+                break
         for a in areas:
             for r in _row(con, "SELECT id, area, question, claim, status, source_title, page_or_location, "
                               "excerpt, review_state FROM evidence WHERE area = ? "
@@ -237,8 +315,10 @@ def build_package(db, *, subsection_key: str, application_key: str, question: st
             # production label.
             if "production" in {_norm(term) for term in terms} and re.search(r"\b[A-Z0-9]+PRD[A-Z0-9]*\b", text.upper()):
                 relevance += 2
-            return (_EVIDENCE_RANK.get(r.get("status", ""), 5), 0 if reason == "question-evidence" else
-                    (1 if reason in ("question-match", "term-match", "area-match") else 2),
+            reason_rank = (0 if reason == "question-evidence" else
+                           1 if reason in ("production-source-match", "classification-production") else
+                           2 if reason in ("classification-topic", "question-match", "term-match", "area-match") else 3)
+            return (_EVIDENCE_RANK.get(r.get("status", ""), 5), reason_rank,
                     -relevance, reason, (r.get("id") or "").lower())
         candidates.sort(key=_ev_rank)
         evidence_total = len(candidates)
@@ -247,7 +327,7 @@ def build_package(db, *, subsection_key: str, application_key: str, question: st
         # apply the cap only to additional supporting rows.  Otherwise the
         # writer can see a card citation that the validator cannot see.
         required = [item for item in candidates if item[0].get("id") in requested_ids
-                    or item[1] == "source-match"]
+                    or item[1] in ("source-match", "production-source-match")]
         supporting = [item for item in candidates if item not in required]
         selected = required + supporting[:max(0, lim["evidence"] - len(required))]
         evidence = []
@@ -358,6 +438,8 @@ def build_package(db, *, subsection_key: str, application_key: str, question: st
         "counts": {
             "evidence": evidence_total, "hosts": all_hosts_total, "connections": conn_total,
             "chunks": chunks_total, "leads": leads_total, "warnings": warnings_total,
+            "classification": {"available": classification_available, "topics": classification_topics,
+                               "counts": classification_counts},
         },
         "evidence": evidence,
         "hosts": scope,
