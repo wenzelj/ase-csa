@@ -215,6 +215,21 @@ class OpenItem:
         return {**_clean(asdict(self)), "source_refs": [ref.to_dict() for ref in self.source_refs]}
 
 
+@dataclass(frozen=True)
+class ResolvedSection:
+    """A serialisable, provenance-preserving result from a section resolver."""
+
+    section: str
+    values: Any = field(default_factory=dict)
+    source_refs: tuple[SourceRef, ...] = ()
+    unresolved_decisions: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"section": self.section, "values": _clean(self.values),
+                "source_refs": [ref.to_dict() for ref in self.source_refs],
+                "unresolved_decisions": _clean(self.unresolved_decisions)}
+
+
 @dataclass
 class ChangeScopeContext:
     project_key: str
