@@ -98,6 +98,8 @@ def _clean(value: Any) -> Any:
         return [_clean(item) for item in value]
     if isinstance(value, dict):
         return {str(key): _clean(item) for key, item in value.items()}
+    if hasattr(value, "to_dict"):
+        return _clean(value.to_dict())
     return value
 
 
@@ -122,6 +124,21 @@ class SourceRef:
 
     def to_dict(self) -> dict[str, Any]:
         return _clean(asdict(self))
+
+
+@dataclass(frozen=True)
+class SourceFact:
+    """One bounded fact together with the source that makes it usable."""
+
+    name: str
+    value: Any = None
+    source_refs: tuple[SourceRef, ...] = ()
+    status: str = "UNKNOWN"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "value": _clean(self.value),
+                "source_refs": [ref.to_dict() for ref in self.source_refs],
+                "status": self.status}
 
 
 @dataclass(frozen=True)
@@ -181,6 +198,7 @@ class ChangeScopeContext:
     template_path: str
     template_hash: str
     host_groups: list[HostGroup] = field(default_factory=list)
+    fact_groups: dict[str, list[SourceFact]] = field(default_factory=dict)
     facts: dict[str, Any] = field(default_factory=dict)
     open_items: list[OpenItem] = field(default_factory=list)
     source_refs: list[SourceRef] = field(default_factory=list)
@@ -203,6 +221,8 @@ class ChangeScopeContext:
             "template_path": self.template_path,
             "template_hash": self.template_hash,
             "host_groups": [item.to_dict() for item in self.host_groups],
+            "fact_groups": {name: [item.to_dict() for item in values]
+                            for name, values in self.fact_groups.items()},
             "facts": _clean(self.facts),
             "open_items": [item.to_dict() for item in self.open_items],
             "source_refs": [item.to_dict() for item in self.source_refs],
