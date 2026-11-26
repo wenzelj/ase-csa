@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 
 SCHEMA_VERSION = "change-scope-v1"
+PROJECT_INPUT_SCHEMA_VERSION = "project-input-v1"
 
 
 class FieldCategory(str, Enum):
@@ -142,6 +143,32 @@ class SourceFact:
 
 
 @dataclass(frozen=True)
+class ProjectInput:
+    """A project-controlled value kept separate from CSA-derived facts."""
+
+    field_name: str
+    value: Any = None
+    provenance: Any = "project-input"
+    required_for_build: bool = False
+    decision_status: str = "decision-required"
+
+    def __post_init__(self) -> None:
+        if not self.field_name:
+            raise ValueError("ProjectInput requires field_name")
+
+    @property
+    def name(self) -> str:
+        return self.field_name
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema_version": PROJECT_INPUT_SCHEMA_VERSION,
+                "field_name": self.field_name, "value": _clean(self.value),
+                "provenance": _clean(self.provenance),
+                "required_for_build": self.required_for_build,
+                "decision_status": self.decision_status}
+
+
+@dataclass(frozen=True)
 class HostGroup:
     group_id: str
     hosts: tuple[str, ...] = ()
@@ -240,6 +267,7 @@ class ScopeProposal:
     host_groups: list[HostGroup] = field(default_factory=list)
     items: list[ScopeItem] = field(default_factory=list)
     open_items: list[OpenItem] = field(default_factory=list)
+    project_inputs: list[ProjectInput] = field(default_factory=list)
     document_fields: dict[str, Any] = field(default_factory=dict)
     traceability: list[dict[str, Any]] = field(default_factory=list)
     state: LifecycleState = LifecycleState.NOT_PREPARED
@@ -277,6 +305,8 @@ class ScopeProposal:
             "host_groups": [item.to_dict() for item in self.host_groups],
             "items": [item.to_dict() for item in self.items],
             "open_items": [item.to_dict() for item in self.open_items],
+            "project_input_schema_version": PROJECT_INPUT_SCHEMA_VERSION,
+            "project_inputs": [item.to_dict() for item in self.project_inputs],
             "document_fields": _clean(self.document_fields),
             "traceability": _clean(self.traceability),
             "run_id": self.run_id,
@@ -312,11 +342,18 @@ class ScopeProposal:
                                       "stakeholders": tuple(item.get("stakeholders", []))}))
         open_items = [OpenItem(**{**item, "source_refs": tuple(source_ref(ref) for ref in item.get("source_refs", []))})
                       for item in value.get("open_items", [])]
+        project_inputs = [ProjectInput(
+            field_name=str(item.get("field_name", item.get("name", ""))),
+            value=item.get("value"), provenance=item.get("provenance", "project-input"),
+            required_for_build=bool(item.get("required_for_build", False)),
+            decision_status=str(item.get("decision_status", "decision-required")))
+                          for item in value.get("project_inputs", [])]
         state = LifecycleState(value.get("state", LifecycleState.NOT_PREPARED.value))
         return cls(project_key=str(value["project_key"]), environment=str(value["environment"]),
                    system_name=str(value["system_name"]), source_hash=str(value["source_hash"]),
                    template_hash=str(value["template_hash"]), host_groups=groups, items=items,
-                   open_items=open_items, document_fields=dict(value.get("document_fields", {})),
+                   open_items=open_items, project_inputs=project_inputs,
+                   document_fields=dict(value.get("document_fields", {})),
                    traceability=list(value.get("traceability", [])), state=state,
                    run_id=value.get("run_id"), output_hash=value.get("output_hash"),
                    validation=dict(value.get("validation", {})))
