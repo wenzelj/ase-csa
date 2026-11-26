@@ -180,7 +180,7 @@ OPERATIONS: dict[str, Operation] = {
     ),
 }
 
-DRAFT_CLIS = frozenset({"claude", "codex", "evo", "qwen8b", "eagle"})
+DRAFT_CLIS = frozenset({"claude", "codex", "evo", "qwen8b", "eagle", "smart_router"})
 
 
 def _registered_project_keys(agents_dir: Path) -> set[str]:
@@ -267,7 +267,7 @@ def build_argv(agents_dir: Path, project_key: str, operation_key: str, request: 
         raise HTTPException(422, "mode must be design, build or review")
     if operation.key in ("answer", "refresh_draft", "improve", "figure_wording", "figure_design", "intake", "resolve_gaps"):
         if request.options.get("cli") not in (None, *DRAFT_CLIS):
-            raise HTTPException(422, "cli must be claude, codex, evo, qwen8b or eagle")
+            raise HTTPException(422, "cli must be claude, codex, evo, qwen8b, eagle or smart_router")
     if operation.key == "freeze" and request.target != "v1":
         raise HTTPException(422, "freeze takes the target v1")
     # Improve is launched by the Evidence Browser as a background job. It has

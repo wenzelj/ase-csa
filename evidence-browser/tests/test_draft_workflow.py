@@ -60,8 +60,18 @@ def test_eagle_is_routed_to_the_configured_interactive_cli():
     command = next(line.split(": ", 1)[1] for line in config.splitlines() if line.startswith("eagle_interactive: "))
     parts = shlex.split(command)
     assert parts[0] == "codex" and "exec" not in parts
-    assert 'model="eagle-codex:64k"' in parts
+    assert 'model="qwen3.8:27b"' in parts
     assert 'model_providers.eagle_ollama.base_url="http://192.168.0.120:11434/v1"' in parts
+
+
+def test_smart_router_is_routed_to_the_configured_interactive_cli():
+    op, argv = commands.build_argv(AGENTS, "traction-scada", "answer", CommandRequest(target="3.1", options={"cli": "smart_router"}))
+    assert op.lock == "docx"
+    assert argv[3:] == ["answer", "3.1", "--cli", "smart_router"]
+    config = (AGENTS / "cli.yaml").read_text()
+    command = next(line.split(": ", 1)[1] for line in config.splitlines() if line.startswith("smart_router_interactive: "))
+    assert "--profile smart-router" in command
+    assert "model=\"csa\"" in command
 
 
 def test_refresh_runs_as_a_visible_one_shot_job():

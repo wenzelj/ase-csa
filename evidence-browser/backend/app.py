@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assets, intake_errors, apply_workflow, audit_workflow, author_workflow, intake_workflow, build_workflow, cleanup_workflow, commands, documents, draft_workflow, improve_workflow, import_answers_workflow, prompts_workflow, explorer, csa_figures, network, global_graph, pipeline, project_setup, project_upload, proposals, review_workflow, sections, validation, word_review, working_document, migration
+from . import assets, intake_errors, apply_workflow, audit_workflow, author_workflow, intake_workflow, build_workflow, cleanup_workflow, commands, documents, draft_workflow, improve_workflow, import_answers_workflow, prompts_workflow, explorer, csa_figures, network, global_graph, pipeline, project_setup, project_upload, proposals, review_workflow, sections, validation, word_review, working_document, migration, scope_workflow
 from .jobs import JobManager
 from .terminal_sessions import check_write_origin
 from .models import CommandRequest, IntakeErrorsResponse, JobCreateRequest
@@ -841,6 +841,54 @@ def get_draft(system_key: str) -> dict[str, Any]:
 @app.get("/api/systems/{system_key}/improve")
 def get_improve(system_key: str) -> dict[str, Any]:
     return improve_workflow.snapshot(agents_dir(), system_project(system_key))
+
+
+@app.get("/api/systems/{system_key}/scope")
+def get_scope(system_key: str, environment: str | None = None) -> dict[str, Any]:
+    if environment is not None and environment not in {"UAT", "PRD"}:
+        raise HTTPException(422, "environment must be UAT or PRD")
+    return scope_workflow.snapshot(system_project(system_key), environment)
+
+
+@app.post("/api/systems/{system_key}/scope/prepare")
+def prepare_scope(system_key: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    return scope_workflow.prepare(system_project(system_key), payload or {})
+
+
+@app.get("/api/systems/{system_key}/scope/{proposal_id}")
+def get_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.validate(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope proposal not found")
+    return result
+
+
+@app.post("/api/systems/{system_key}/scope/{proposal_id}/validate")
+def validate_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.validate(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope proposal not found")
+    return result
+
+
+@app.post("/api/systems/{system_key}/scope/{proposal_id}/build")
+def build_scope_proposal(system_key: str, proposal_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    result = scope_workflow.build(system_project(system_key), proposal_id, payload or {})
+    if result.get("status") in {"BLOCKED", "NOT_FOUND"}:
+        raise HTTPException(409 if result.get("status") == "BLOCKED" else 404, result.get("message", "proposal not found"))
+    return result
+
+
+@app.post("/api/systems/{system_key}/scope/{proposal_id}/discard")
+def discard_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.discard(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope proposal not found")
+    return result
+
+
+@app.get("/api/systems/{system_key}/scope/{proposal_id}/preview")
+def preview_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.preview(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope preview not found")
+    return result
 
 
 @app.get("/api/systems/{system_key}/sections/{section}/improve")

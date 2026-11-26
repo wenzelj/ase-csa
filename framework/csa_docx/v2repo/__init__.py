@@ -24,6 +24,8 @@ from .exports import _Export
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 DB_NAME = "csa.sqlite"
 BACKUPS_DIR = "backups"
+BACKUP_RETENTION = 30
+_TIMESTAMPED_BACKUP = re.compile(r"^csa\.sqlite\.\d{8}T\d{6}(?:\.\d+)?$")
 
 # ---------------------------------------------------------------------------
 # evidence_matrix.py's quote check, imported — never re-implemented (S583)
@@ -206,7 +208,26 @@ class Repo:
             n += 1
         if self.path.exists():
             shutil.copy2(self.path, target)
+        self._prune_timestamped_backups()
         return target
+
+    def _prune_timestamped_backups(self) -> None:
+        """Keep a bounded rollback window without removing named checkpoints.
+
+        Transaction backups are full SQLite copies.  Retain the newest bounded set
+        of framework-generated timestamped copies, while leaving manually named
+        checkpoints (for example migration or repair snapshots) untouched.
+        """
+        timestamped = [
+            path for path in self.backup_dir.iterdir()
+            if path.is_file() and _TIMESTAMPED_BACKUP.fullmatch(path.name)
+        ]
+        timestamped.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
+        for path in timestamped[BACKUP_RETENTION:]:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
 
     # ----------------------------------------------------------------------- tx
     @contextmanager

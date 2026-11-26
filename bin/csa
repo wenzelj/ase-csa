@@ -632,6 +632,18 @@ def answer_launch_args(p: dict, r: dict, number: str, card: Path, sheet: Path,
         key, sep, value = item.partition("=")
         if sep and key.strip().upper() in _ANSWER_PATH_INPUTS:
             args.append(f"{key}={model_file_path(p, r, value)}")
+        elif a.key == "build":
+            from csa_docx.change_scope.contract import ScopeProposal, LifecycleState
+            from csa_docx.change_scope.writer import build_scope_docx
+            if not a.confirm:
+                print(json.dumps({"status": "BLOCKED", "message": "build requires --confirm"}, indent=2)); return 2
+            proposal_path = Path(p["work_dir"]) / "scope-proposals" / str(a.proposal) / "proposal.json"
+            if not proposal_path.is_file(): result = {"status": "NOT_FOUND", "proposal": a.proposal}
+            else:
+                proposal = ScopeProposal.from_dict(json.loads(proposal_path.read_text()))
+                proposal.state = LifecycleState.READY_TO_BUILD
+                output = Path(a.output) if a.output else Path(p["project_root"]) / "03 Scope Proposal/01 Final Version" / f"NetSeg_Change_Scope_{p.get('application', p['key'])}_{proposal.environment}_v0.1.docx"
+                result = {"status": "BUILT", "output": str(build_scope_docx(proposal, proposal.template_hash and (ROOT / "CSA Template/NetSeg Change Scope Options - TEMPLATE - v0.1.docx"), output))}
         else:
             args.append(item)
     return args
@@ -2074,7 +2086,45 @@ def scope_entry(key: str) -> str | None:
 
 
 def cmd_scope(a):
-    """Print one domain's entry from the section scope map. No project needed."""
+    """Print one domain's entry, or run a ChangeScope operation when requested."""
+    if a.key in {"status", "prepare", "validate", "build", "preview", "export"} and getattr(a, "project", None):
+        if str(FRAMEWORK) not in sys.path:
+            sys.path.insert(0, str(FRAMEWORK))
+        p = project(a.project)
+        if a.key == "status":
+            root = Path(p["work_dir"]) / "scope-proposals"
+            result = {"project_key": p["key"], "proposals": [str(x.parent) for x in root.glob("*/proposal.json")] if root.is_dir() else []}
+        elif a.key == "prepare":
+            from csa_docx.change_scope.prepare import prepare_scope
+            facts = json.loads(Path(a.facts).read_text()) if getattr(a, "facts", None) else {}
+            proposal, result = prepare_scope(project=p, environment=a.environment, template_path=a.template or (ROOT / "CSA Template" / "NetSeg Change Scope Options - TEMPLATE - v0.1.docx"), source_document=a.source, facts=facts)
+            if proposal is not None:
+                proposal_dir = Path(p["work_dir"]) / "scope-proposals" / f"{p['key']}-{a.environment.lower()}"
+                proposal_dir.mkdir(parents=True, exist_ok=True)
+                (proposal_dir / "proposal.json").write_text(json.dumps(proposal.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        elif a.key == "build":
+            from csa_docx.change_scope.contract import LifecycleState, ScopeProposal
+            from csa_docx.change_scope.writer import build_scope_docx
+            proposal_path = Path(p["work_dir"]) / "scope-proposals" / str(a.proposal) / "proposal.json"
+            if not proposal_path.is_file():
+                result = {"status": "NOT_FOUND", "proposal": a.proposal}
+            elif not a.confirm:
+                result = {"status": "CONFIRM_REQUIRED", "message": "pass --confirm to build the DOCX"}
+            else:
+                proposal = ScopeProposal.from_dict(json.loads(proposal_path.read_text(encoding="utf-8")))
+                proposal.state = LifecycleState.READY_TO_BUILD
+                template = Path(a.template or (ROOT / "CSA Template" / "NetSeg Change Scope Options - TEMPLATE - v0.1.docx"))
+                output = Path(a.output) if a.output else (Path(p["project_root"]) / "03 Scope Proposal" / "01 Final Version" / f"NetSeg_Change_Scope_{proposal.system_name.replace(' ', '')}_{proposal.environment}_v0.1.docx")
+                built = build_scope_docx(proposal, template, output, confirm_overwrite=bool(getattr(a, "overwrite", False)))
+                proposal_path.write_text(json.dumps(proposal.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                result = {"status": "BUILT", "proposal": str(proposal_path), "output": str(built), "output_hash": proposal.output_hash}
+        else:
+            from csa_docx.change_scope import validate_proposal
+            proposal_path = Path(p["work_dir"]) / "scope-proposals" / str(a.proposal) / "proposal.json"
+            if not proposal_path.is_file(): result = {"status": "NOT_FOUND", "proposal": a.proposal}
+            else: result = validate_proposal(__import__("csa_docx.change_scope.contract", fromlist=["ScopeProposal"]).ScopeProposal.from_dict(json.loads(proposal_path.read_text())))
+        print(json.dumps(result, indent=2, default=str) if getattr(a, "json", False) else json.dumps(result, indent=2, default=str))
+        return 0 if result.get("status") in {"READY", "NEEDS_INPUTS", "BUILT", None} else 2
     text = scope_entry(a.key)
     if text is None:
         keys = [l[4:].split(" ", 1)[0] for l in SCOPE_MAP.read_text(encoding="utf-8").splitlines()
@@ -7802,7 +7852,8 @@ def main(argv=None) -> int:
     record.add_argument("--kind", choices=sorted(ACCEPTANCE_ARTIFACTS), required=True)
     record.add_argument("--input", required=True, help="JSON artifact to validate and record")
     record.set_defaults(fn=cmd_acceptance_record)
-    s = sp("scope", cmd_scope, help="one domain's entry from the section scope map"); s.add_argument("key")
+    s = sp("scope", cmd_scope, help="one domain's entry from the section scope map or ChangeScope operation"); s.add_argument("key")
+    s.add_argument("--environment", choices=("UAT", "PRD")); s.add_argument("--template"); s.add_argument("--source"); s.add_argument("--facts"); s.add_argument("--proposal"); s.add_argument("--output"); s.add_argument("--confirm", action="store_true"); s.add_argument("--overwrite", action="store_true")
     s.add_argument("--json", action="store_true")
     s = sp("brief", cmd_brief, help="the section brief skeleton for an author run (scope map + reviewer comments)"); s.add_argument("section")
     s = sp("budget", cmd_budget, help="tokens each agent loads before it starts"); s.add_argument("verb", nargs="?")

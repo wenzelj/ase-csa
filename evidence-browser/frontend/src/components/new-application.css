@@ -12,6 +12,9 @@
 .new-app-tree ul { margin-bottom: 0; overflow-wrap: anywhere; }
 .new-app-actions { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }
 .new-app-selection progress { width: 100%; margin-top: 1rem; accent-color: var(--ase-operational); }
+.scope-proposal-page .new-app-selection label { display: grid; gap: .3rem; margin: .8rem 0; font-weight: 700; }
+.scope-proposal-page .new-app-selection input, .scope-proposal-page .new-app-selection textarea, .scope-proposal-page .new-app-selection select { width: 100%; box-sizing: border-box; padding: .55rem; border: 1px solid var(--ase-line); border-radius: 6px; background: #fff; color: inherit; font: inherit; font-weight: 400; }
+.scope-proposal-page .new-app-selection textarea { min-height: 4rem; resize: vertical; }
 .new-app-error { color: var(--red); font-weight: 600; }
 .new-app-form-section { padding: 1rem 0; border-top: 1px solid var(--ase-line); }
 .new-app-form-section h3 { margin: 0 0 .7rem; }

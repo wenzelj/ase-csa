@@ -1,0 +1,14 @@
+{
+  "reference": "UTC DTC",
+  "role": "reference workflow only",
+  "configured_source": "02 Current State Assessment/01 Final Version/OT35_Current_State_Assessment_UTCDTC v0.1.docx",
+  "supplied_reference_source": "02 Current State Assessment/01 Final Version/OT35_Current_State_Assessment_UTCDTC v.99.docx",
+  "selection_status": "BLOCKED_UNTIL_EXPLICIT_SOURCE",
+  "scope": ["UTC", "DTC", "SIGMA", "PMKY"],
+  "excluded_boundary": "KVM platform boundary is not silently included; confirm separately.",
+  "mappings": {
+    "host_groups": "CSA in-scope devices and infrastructure tables",
+    "dependencies": "CSA dependency and service findings",
+    "open_items": "CSA discovery-required and unresolved findings"
+  }
+}
