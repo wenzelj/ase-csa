@@ -63,6 +63,47 @@ def _addresses(proposal: ScopeProposal) -> dict[str, tuple[str, ...]]:
         result[str(row["item_id"])] = tuple(str(value) for value in (values or ()))
     return result
 
+
+def validate_open_items(proposal: ScopeProposal, *, template_text: str = "") -> dict[str, Any]:
+    """Ensure each unresolved decision has an owned open question."""
+    errors: list[dict[str, str]] = []
+    active = [item for item in proposal.open_items if item.status.casefold() != "closed"]
+    questions = [" ".join(item.question.casefold().split()) for item in active]
+    exceptions = proposal.document_fields.get("approved_exceptions", ())
+    exceptions = {str(value).casefold() for value in (exceptions or ())}
+
+    def covered(needle: str, item_id: str = "") -> bool:
+        needle = needle.casefold()
+        return any(needle in question and (not item_id or item_id.casefold() in question)
+                   for question in questions)
+
+    def require(needle: str, item_id: str = "") -> None:
+        if needle.casefold() not in exceptions and not covered(needle, item_id):
+            errors.append({"code": "MISSING_OPEN_ITEM", "message": item_id or needle})
+
+    for item in proposal.items:
+        if item.decision_required or item.applicability.casefold().startswith("decision required"):
+            require("catalogue applicability", item.item_id)
+        for dependency in item.depends_on:
+            # The draft lane cannot prove dependencies from the proposal alone;
+            # an open question is required whenever the item carries one.
+            require(f"dependency {dependency}", item.item_id)
+        if not item.effort:
+            require("delivery effort", item.item_id)
+        if not any(token in item.operational_impact.casefold() for token in ("outage", "downtime", "none")):
+            require("outage or downtime", item.item_id)
+    for value in proposal.project_inputs:
+        if value.required_for_build and value.decision_status.casefold() not in {"provided", "closed"}:
+            require(f"project input {value.field_name}")
+    for placeholder in scan_output(template_text)["placeholders"]:
+        require(f"template placeholder {placeholder}")
+
+    for item in proposal.open_items:
+        if item.status.casefold() != "closed" and not item.owner.strip():
+            errors.append({"code": "OPEN_ITEM_MISSING_OWNER", "message": item.question})
+    return {"status": "READY" if not errors else "BLOCKED", "errors": errors,
+            "open_items": len(proposal.open_items), "active_open_items": len(active)}
+
 def validate_proposal(proposal: ScopeProposal, *, current_source_hash: str | None = None,
                       current_template_hash: str | None = None, template_text: str = "") -> dict[str, Any]:
     errors: list[dict[str, str]] = []
@@ -117,6 +158,8 @@ def validate_proposal(proposal: ScopeProposal, *, current_source_hash: str | Non
             errors.append({"code": "TRACEABILITY_MISMATCH", "message": item.item_id})
     if _CREDENTIAL.search(template_text):
         errors.append({"code": "CREDENTIAL_TEXT", "message": "credential-like text is not permitted"})
+    open_item_result = validate_open_items(proposal, template_text=template_text)
+    errors.extend(open_item_result["errors"])
     output = scan_output(template_text)
     if output["guidance"]: errors.append({"code": "GUIDANCE_REMAINS", "message": "template guidance remains"})
     if output["placeholders"]: errors.append({"code": "PLACEHOLDER_REMAINS", "message": ", ".join(output["placeholders"][:5])})
@@ -124,6 +167,7 @@ def validate_proposal(proposal: ScopeProposal, *, current_source_hash: str | Non
     supported_claims = claim_count - sum(len(entries) for entries in claim_findings.values())
     result = {"status": "BLOCKED" if errors else "READY", "errors": errors, "warnings": warnings,
               "decision_required": decisions, "claim_findings": claim_findings,
+              "open_items": open_item_result,
               "claim_coverage": {"claims": claim_count, "supported": max(0, supported_claims),
                                  "coverage": (supported_claims / claim_count if claim_count else 1.0)}}
     proposal.validation = result

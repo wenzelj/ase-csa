@@ -1,7 +1,8 @@
 from csa_docx.change_scope.contract import ChangeScopeContext, ScopeProposal, SourceRef, LifecycleState
 from csa_docx.change_scope.contract import HostGroup, ScopeItem
 from csa_docx.change_scope.draft import (draft_scope_batch, resolve_host_groups,
-                                          resolve_scope_item)
+                                          resolve_scope_item, build_open_items)
+from csa_docx.change_scope.validate import validate_open_items
 
 def test_draft_rejects_unsupported_evidence():
     ctx = ChangeScopeContext("x", "UAT", "Demo", "a.docx", "sha256:a", "t.docx", "sha256:b",
@@ -35,3 +36,31 @@ def test_resolve_scope_item_marks_unresolved_dependency():
     result = resolve_scope_item(ctx, item)
     assert result["unresolved_decisions"][0]["field"] == "dependency:DNS-01"
     assert result["unresolved_decisions"][0]["status"] == "decision-required"
+
+
+def test_open_item_requires_owner():
+    p = ScopeProposal("x", "UAT", "Demo", "a", "b")
+    from csa_docx.change_scope.contract import OpenItem
+    p.open_items = [OpenItem("q")]
+    assert any(error["code"] == "OPEN_ITEM_MISSING_OWNER"
+               for error in validate_open_items(p)["errors"])
+
+
+def test_open_item_covers_missing_dependency_and_catalogue_applicability():
+    item = ScopeItem("SR1", "DNS", depends_on=("DNS-01",))
+    p = ScopeProposal("x", "UAT", "Demo", "a", "b", items=[item])
+    items = build_open_items(ChangeScopeContext("x", "UAT", "Demo", "a.docx", "a", "t.docx", "b"), p)
+    questions = " ".join(open_item.question for open_item in items)
+    assert "dependency DNS-01" in questions
+    assert "catalogue applicability" in questions
+    assert validate_open_items(p)["status"] == "READY"
+
+
+def test_closed_open_item_is_preserved_without_regeneration():
+    from csa_docx.change_scope.contract import OpenItem
+    closed = OpenItem("[SR1] Confirm catalogue applicability for SR1 (Applies or N/A).",
+                      owner="owner", status="closed")
+    p = ScopeProposal("x", "UAT", "Demo", "a", "b", items=[ScopeItem("SR1", "DNS")],
+                      open_items=[closed])
+    result = build_open_items(ChangeScopeContext("x", "UAT", "Demo", "a.docx", "a", "t.docx", "b"), p)
+    assert [item.status for item in result if "catalogue applicability" in item.question] == ["closed"]

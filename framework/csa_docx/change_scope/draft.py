@@ -1,8 +1,10 @@
 """Bounded ChangeScope drafting contract; model transport is supplied by caller."""
 from __future__ import annotations
+import re
 from typing import Any, Callable, Mapping
 from .contract import (ChangeScopeContext, ScopeProposal, ScopeItem, SourceRef,
-                       LifecycleState, ResolvedSection)
+                       LifecycleState, ResolvedSection, OpenItem)
+from .template_manifest import scan_output
 
 
 def _resolution(section: str, values: Any, refs: list[SourceRef],
@@ -49,6 +51,109 @@ def _dependency_names(context: ChangeScopeContext) -> set[str]:
         if name:
             names.add(str(name))
     return names
+
+
+def _open_item_id(question: str, item_id: str = "") -> str:
+    """Give an open question a stable, human-readable affected-item prefix."""
+    return f"[{item_id}] {question}" if item_id and f"[{item_id}]" not in question else question
+
+
+def _open_item_key(question: str) -> str:
+    return " ".join(re.sub(r"^\[[^]]+\]\s*", "", question).casefold().split())
+
+
+def _record_values(context: ChangeScopeContext, *names: str) -> list[Any]:
+    values: list[Any] = []
+    for name in names:
+        values.extend(context.fact_groups.get(name, ()) or ())
+        value = context.facts.get(name)
+        if isinstance(value, (list, tuple)):
+            values.extend(value)
+        elif value is not None:
+            values.append(value)
+    return values
+
+
+def build_open_items(context: ChangeScopeContext, proposal: ScopeProposal | None = None,
+                     *, template_text: str = "") -> list[OpenItem]:
+    """Build the review queue for unresolved Change Scope decisions.
+
+    Existing items are retained, including closed items.  New questions are
+    deterministic and consolidated so repeated prepare runs do not multiply
+    the queue.
+    """
+    existing = list(context.open_items)
+    if proposal is not None:
+        existing.extend(proposal.open_items)
+    by_key: dict[str, OpenItem] = {}
+    for item in existing:
+        by_key.setdefault(_open_item_key(item.question), item)
+
+    def add(question: str, *, item_id: str = "", owner: str = "Project owner",
+            status: str = "open", refs: tuple[SourceRef, ...] = ()) -> None:
+        question = _open_item_id(question, item_id)
+        key = _open_item_key(question)
+        if key in by_key:
+            old = by_key[key]
+            if old.status.casefold() == "closed":
+                return
+            ids = []
+            for value in (old.question, question):
+                match = re.match(r"^\[([^]]+)\]\s*", value)
+                if match:
+                    ids.extend(part.strip() for part in match.group(1).split(","))
+            prefix = f"[{','.join(dict.fromkeys(ids))}] " if ids else ""
+            body = re.sub(r"^\[[^]]+\]\s*", "", old.question)
+            by_key[key] = OpenItem(prefix + body, old.owner or owner, old.status,
+                                   old.source_refs or refs)
+        else:
+            by_key[key] = OpenItem(question, owner, status, refs)
+
+    inputs = proposal.project_inputs if proposal is not None else []
+    for value in inputs:
+        if value.required_for_build and value.decision_status.casefold() not in {"provided", "closed"}:
+            add(f"Confirm project input {value.field_name}.", owner="Project owner")
+
+    items = proposal.items if proposal is not None else []
+    known_dependencies = _dependency_names(context)
+    for item in items:
+        if item.decision_required or item.applicability.casefold().startswith("decision required"):
+            add(f"Confirm catalogue applicability for {item.item_id} (Applies or N/A).",
+                item_id=item.item_id, owner=item.stakeholders[0] if item.stakeholders else "Technical owner")
+        for dependency in item.depends_on:
+            if dependency not in known_dependencies:
+                add(f"Confirm dependency {dependency} for {item.item_id}.", item_id=item.item_id,
+                    owner=item.stakeholders[0] if item.stakeholders else "Technical owner")
+        if not item.effort:
+            add("Provide the delivery effort estimate.", item_id=item.item_id,
+                owner=item.stakeholders[0] if item.stakeholders else "Delivery owner")
+        if not any(token in item.operational_impact.casefold() for token in ("outage", "downtime", "none")):
+            add("Confirm outage or downtime requirement.", item_id=item.item_id,
+                owner=item.stakeholders[0] if item.stakeholders else "Operations owner")
+
+    text = template_text or str(context.facts.get("template_text", ""))
+    if text:
+        for placeholder in scan_output(text)["placeholders"]:
+            add(f"Resolve template placeholder {placeholder}.", owner="Document owner")
+
+    discovery = _record_values(context, "csa_discovery_required", "discovery_required",
+                               "CSA Discovery Required")
+    for record in discovery:
+        if isinstance(record, dict):
+            question = str(record.get("question") or record.get("description") or record.get("name") or "Complete CSA Discovery Required record.")
+            owner = str(record.get("owner") or "Discovery owner")
+            item_id = str(record.get("item_id") or record.get("affected_item_id") or "")
+            status = str(record.get("status") or "open")
+            refs = tuple(record.get("source_refs", ()))
+        else:
+            question, owner, item_id, status, refs = str(record), "Discovery owner", "", "open", ()
+        if status.casefold() != "closed":
+            add(question, item_id=item_id, owner=owner, status=status, refs=refs)
+
+    result = list(by_key.values())
+    if proposal is not None:
+        proposal.open_items = result
+    return result
 
 
 def _verified_dependency(fact: Any) -> bool:
