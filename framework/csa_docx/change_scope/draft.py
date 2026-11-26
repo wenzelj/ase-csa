@@ -51,6 +51,86 @@ def _dependency_names(context: ChangeScopeContext) -> set[str]:
     return names
 
 
+def _verified_dependency(fact: Any) -> bool:
+    """Only source-checked dependency facts may create system-specific items."""
+    return (getattr(fact, "status", "").casefold() == "verified" and
+            bool(getattr(fact, "source_refs", ())) and
+            all((ref.status or "").casefold() == "verified" for ref in fact.source_refs))
+
+
+def map_catalogue_items(context: ChangeScopeContext,
+                        proposal: ScopeProposal) -> ScopeProposal:
+    """Join CSA ratings and verified dependencies to the catalogue skeleton.
+
+    Unmapped standard items remain decision-required.  New SR12+ items are
+    created only from verified ``SourceFact`` dependency rows; free-form
+    values in ``context.facts`` are deliberately not eligible.
+    """
+    mappings = context.facts.get("catalogue_mappings", ())
+    by_item: dict[str, dict[str, Any]] = {}
+    for mapping in mappings or ():
+        if isinstance(mapping, Mapping) and mapping.get("item_id"):
+            by_item[str(mapping["item_id"])] = dict(mapping)
+    for fact in context.fact_groups.get("csa_ratings", ()):
+        if not isinstance(fact.value, Mapping):
+            continue
+        value = fact.value
+        item_ids = value.get("catalogue_items", value.get("catalogue_item", value.get("item_id", ())))
+        if isinstance(item_ids, str):
+            item_ids = (item_ids,)
+        for item_id in item_ids or ():
+            rating = str(value.get("rating", ""))
+            by_item.setdefault(str(item_id), {
+                "item_id": str(item_id),
+                "applicability": "N/A: CSA rating is Not Applicable" if rating.casefold() in {"n/a", "not applicable"} else "Applies",
+                "reason": f"CSA requirement {fact.name} is rated {rating}." if rating else f"CSA requirement {fact.name} is mapped.",
+                "sep_ids": (str(value.get("requirement_id", fact.name)),),
+                "source_refs": fact.source_refs,
+                "decision_required": False,
+            })
+
+    updated: list[ScopeItem] = []
+    for item in proposal.items:
+        mapping = by_item.get(item.item_id)
+        if not mapping:
+            updated.append(item)
+            continue
+        raw_refs = tuple(mapping.get("source_refs", ()))
+        refs = tuple(ref if isinstance(ref, SourceRef) else SourceRef(
+            kind=str(ref["kind"]), label=str(ref["label"]), source=str(ref["source"]),
+            evidence_ids=tuple(ref.get("evidence_ids", ())), anchor=ref.get("anchor"),
+            status=ref.get("status"), excerpt=ref.get("excerpt")) for ref in raw_refs)
+        updated.append(ScopeItem(
+            **{**item.__dict__, "applicability": str(mapping.get("applicability", item.applicability)),
+               "reason": str(mapping.get("reason", item.reason)),
+               "sep_ids": tuple(mapping.get("sep_ids", item.sep_ids)),
+               "host_groups": tuple(mapping.get("host_groups", item.host_groups)),
+               "source_refs": refs,
+               "decision_required": bool(mapping.get("decision_required", False))}))
+
+    next_id = 12
+    for fact in context.fact_groups.get("dependencies", ()):
+        if not _verified_dependency(fact):
+            continue
+        value = fact.value if isinstance(fact.value, Mapping) else {}
+        dependency = str(value.get("name") or fact.name)
+        mapped_to = value.get("catalogue_item") or value.get("item_id")
+        if mapped_to or dependency in {dep for item in updated for dep in item.depends_on}:
+            continue
+        while f"SR{next_id}" in {item.item_id for item in updated}:
+            next_id += 1
+        updated.append(ScopeItem(
+            item_id=f"SR{next_id}", title=dependency, applicability="Applies",
+            reason=f"Verified dependency {dependency} is outside SR1-SR11.",
+            host_groups=tuple(value.get("host_groups", ())), depends_on=(dependency,),
+            operational_impact=str(value.get("operational_impact", "")),
+            stakeholders=tuple(value.get("stakeholders", ())), source_refs=fact.source_refs,
+            decision_required=False))
+        next_id += 1
+    proposal.items = updated
+    return proposal
+
+
 def resolve_document_control(context: ChangeScopeContext,
                              proposal: ScopeProposal | None = None) -> dict[str, Any]:
     """Resolve document controls from context identity and labelled inputs."""
