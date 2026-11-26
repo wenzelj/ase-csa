@@ -17,6 +17,44 @@ from typing import Any, Mapping
 SCHEMA_VERSION = "change-scope-v1"
 
 
+class FieldCategory(str, Enum):
+    DOCUMENT_CONTROL = "document-control"
+    SUMMARY = "summary"
+    HOST_GROUP = "host-group"
+    DEPENDENCY = "dependency"
+    CATALOGUE = "catalogue"
+    OPEN_ITEM = "open-item"
+    SEP_TRACEABILITY = "sep-traceability"
+    UNSUPPORTED = "unsupported"
+
+
+class SourceClass(str, Enum):
+    CSA_DERIVED = "csa-derived"
+    FRAMEWORK_DERIVED = "framework-derived"
+    PROJECT_INPUT = "project-input"
+    DECISION_REQUIRED = "decision-required"
+
+
+@dataclass(frozen=True)
+class TemplateField:
+    placeholder: str
+    category: str
+    section_anchor: str
+    source_class: str
+    required: bool
+    validation_rule: str
+    block_anchor: str
+    occurrence: int
+    output: bool = True
+
+    @property
+    def optional(self) -> bool:
+        return not self.required
+
+    def to_dict(self) -> dict[str, Any]:
+        return _clean(asdict(self))
+
+
 class LifecycleState(str, Enum):
     NOT_PREPARED = "not-prepared"
     NEEDS_INPUTS = "needs-inputs"
