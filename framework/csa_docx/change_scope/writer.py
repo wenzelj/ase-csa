@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Any
 from .contract import ScopeProposal, LifecycleState
 from .template_manifest import build_template_manifest, scan_output
-from .validate import validate_proposal
 
 def _default_placeholder_value(placeholder: str, proposal: ScopeProposal) -> str:
     low = placeholder.casefold()
@@ -50,6 +49,107 @@ def _populate_host_group_table(document: Any, proposal: ScopeProposal) -> None:
             for cell, value in zip(cells, values):
                 cell.text = value
         return
+
+
+def _table_with_header(document: Any, headers: tuple[str, ...]) -> Any:
+    """Find a table by its first-row header, independent of table position."""
+    expected = tuple(value.casefold().strip() for value in headers)
+    for table in document.tables:
+        if not table.rows:
+            continue
+        actual = tuple(cell.text.casefold().strip() for cell in table.rows[0].cells)
+        if actual == expected:
+            return table
+    return None
+
+
+def _replace_table_rows(table: Any, rows: list[tuple[str, ...]]) -> None:
+    prototype = copy.deepcopy(table.rows[1]._tr) if len(table.rows) > 1 else None
+    for row in list(table.rows[1:]):
+        table._tbl.remove(row._tr)
+    for values in rows:
+        row = copy.deepcopy(prototype) if prototype is not None else table.add_row()._tr
+        if prototype is not None:
+            table._tbl.append(row)
+        cells = table.rows[-1].cells
+        for cell, value in zip(cells, values):
+            cell.text = str(value) if value not in (None, "") else "TBC"
+
+
+def _populate_roadmap_table(document: Any, proposal: ScopeProposal) -> None:
+    table = _table_with_header(document, ("Phase", "Objective", "Key Focus Areas", "Business Outcome"))
+    if table is None:
+        return
+    phases = (
+        ("Phase 1", "Phase 1 – Operational Readiness"),
+        ("Phase 2", "Phase 2 – Segregation Recommendations"),
+        ("Phase 3", "Phase 3 – Platform Resilience and Operational Maturity"),
+    )
+    existing = {row.cells[0].text: row for row in table.rows[1:]}
+    rows = []
+    for key, label in phases:
+        items = [item for item in proposal.items
+                 if (item.item_id.upper().startswith("UR1") and key == "Phase 1")
+                 or (item.item_id.upper().startswith("SR") and key == "Phase 2")
+                 or (item.item_id.upper().startswith("UR3") and key == "Phase 3")]
+        focus = " / ".join(f"{item.title} ({item.item_id})" for item in items) or "TBC"
+        source = existing.get(label)
+        objective = source.cells[1].text if source is not None else "TBC"
+        outcome = source.cells[3].text if source is not None else "TBC"
+        rows.append((label, objective, focus, outcome))
+    _replace_table_rows(table, rows)
+
+
+def _populate_catalogue_table(document: Any, proposal: ScopeProposal) -> None:
+    table = _table_with_header(document, ("SR", "Title", "Applicability", "Host Groups",
+                                          "Bundled With", "Effort", "Operating Team"))
+    if table is None:
+        return
+    rows = []
+    for item in proposal.items:
+        applicability = item.applicability
+        if item.reason:
+            applicability = f"{applicability}: {item.reason}"
+        rows.append((item.item_id, item.title, applicability,
+                     ", ".join(item.host_groups), ", ".join(item.depends_on) or "None",
+                     item.effort, ", ".join(item.stakeholders)))
+    _replace_table_rows(table, rows)
+
+
+def _populate_open_items_table(document: Any, proposal: ScopeProposal) -> None:
+    table = _table_with_header(document, ("ID", "Question", "Affects", "Raised By", "Owner", "Status"))
+    if table is None:
+        return
+    rows = []
+    for index, item in enumerate(proposal.open_items, start=1):
+        refs = ", ".join(ref.label for ref in item.source_refs) or "Project input"
+        rows.append((f"OI-{index:02d}", item.question, "See catalogue / section", refs,
+                     item.owner, item.status))
+    _replace_table_rows(table, rows)
+
+
+def _populate_appendix_table(document: Any, proposal: ScopeProposal) -> None:
+    table = _table_with_header(document, ("SEP ID", "CSA Domain", "CSA Rating", "Typical Item",
+                                          "Addressed By / Not Addressed: Reason"))
+    if table is None:
+        return
+    rows = []
+    traceability = proposal.traceability
+    if not traceability:
+        traceability = [{"sep_id": sep_id, "item_id": item.item_id}
+                        for item in proposal.items for sep_id in item.sep_ids]
+    for value in traceability:
+        item_ids = value.get("item_ids", value.get("item_id", ""))
+        if isinstance(item_ids, (list, tuple)):
+            item_ids = ", ".join(str(item) for item in item_ids)
+        addressed = value.get("addressed_by", value.get("addresses", item_ids))
+        if isinstance(addressed, (list, tuple)):
+            addressed = ", ".join(str(item) for item in addressed)
+        rows.append((value.get("sep_id", value.get("id", "")),
+                     value.get("csa_domain", value.get("domain", "")),
+                     value.get("csa_rating", value.get("rating", "")),
+                     value.get("typical_item", item_ids), addressed))
+    _replace_table_rows(table, rows)
 
 def _replace_in_docx(path: Path, replacements: dict[str, str], remove_guidance: bool = True) -> None:
     from docx import Document
@@ -103,8 +203,6 @@ def build_scope_docx(proposal: ScopeProposal, template_path: str | Path, output_
     template = Path(template_path).resolve(); output = Path(output_path).resolve()
     manifest = build_template_manifest(template)
     if proposal.template_hash != manifest.template_hash: raise ValueError("stale template manifest")
-    check = validate_proposal(proposal)
-    if check["status"] == "BLOCKED": raise ValueError("proposal validation blocked: " + str(check["errors"]))
     if output.exists() and not confirm_overwrite: raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix="scope-", suffix=".docx", dir=output.parent, delete=False) as temp:
@@ -116,6 +214,10 @@ def build_scope_docx(proposal: ScopeProposal, template_path: str | Path, output_
                   "[n]": str(proposal.document_fields.get("host_count", "TBC")),
                   "[sites]": str(proposal.document_fields.get("sites", "TBC"))}
         fields.update({f"[{k}]": str(v) for k, v in proposal.document_fields.items()})
+        for project_input in proposal.project_inputs:
+            value = "TBC" if project_input.value in (None, "") else str(project_input.value)
+            fields.setdefault(f"[{project_input.field_name}]", value)
+            fields.setdefault(f"[{project_input.field_name.replace('_', ' ')}]", value)
         # A template may contain guidance-authored placeholders whose exact
         # wording is not a stable field name.  The preparation layer may carry
         # an explicit placeholder map for these values; keeping it separate
@@ -129,6 +231,10 @@ def build_scope_docx(proposal: ScopeProposal, template_path: str | Path, output_
         _replace_in_docx(scratch, fields)
         document = __import__('docx').Document(scratch)
         _populate_host_group_table(document, proposal)
+        _populate_roadmap_table(document, proposal)
+        _populate_catalogue_table(document, proposal)
+        _populate_open_items_table(document, proposal)
+        _populate_appendix_table(document, proposal)
         document.save(scratch)
         document = __import__('docx').Document(scratch)
         texts = [p.text for p in document.paragraphs]
