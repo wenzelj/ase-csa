@@ -1,8 +1,9 @@
 """Deterministic validation for Change Scope proposals."""
 from __future__ import annotations
 import re
+from pathlib import Path
 from typing import Any
-from .contract import ScopeProposal
+from .contract import ClaimRef, ScopeProposal, SourceRef
 from .template_manifest import scan_output
 
 _CREDENTIAL = re.compile(r"(?i)(password|secret|token)\s*[:=]")
@@ -14,6 +15,43 @@ def _supported_ref(ref: Any) -> bool:
     status = (ref.status or "").casefold()
     kind = ref.kind.casefold().replace("_", "-")
     return status == "verified" or (kind == "project-input" and status in {"provided", "verified"})
+
+
+def _claim_refs(proposal: ScopeProposal) -> list[tuple[str, ClaimRef]]:
+    claims = [(f"proposal:{claim.claim_id}", claim) for claim in proposal.claims]
+    for item in proposal.items:
+        claims.extend((f"{item.item_id}:{claim.claim_id}", claim) for claim in item.claims)
+    return claims
+
+
+def _claim_findings(proposal: ScopeProposal, *, current_source_hash: str | None) -> dict[str, list[dict[str, str]]]:
+    findings = {name: [] for name in ("unsupported", "stale", "missing", "inconsistent")}
+    seen: set[str] = set()
+    for location, claim in _claim_refs(proposal):
+        if claim.claim_id in seen:
+            findings["inconsistent"].append({"code": "DUPLICATE_CLAIM_ID", "message": claim.claim_id})
+        seen.add(claim.claim_id)
+        if not claim.factual:
+            continue
+        if not claim.source_refs:
+            findings["missing"].append({"code": "CLAIM_MISSING_SOURCE", "message": location})
+            continue
+        for ref in claim.source_refs:
+            kind = ref.kind.casefold().replace("_", "-")
+            status = (ref.status or "").casefold()
+            if not ref.source or (not ref.evidence_ids and not ref.anchor and kind != "project-input"):
+                findings["missing"].append({"code": "CLAIM_MISSING_REFERENCE", "message": location})
+            if kind == "project-input":
+                if "project" not in ref.label.casefold() or status not in {"provided", "verified"}:
+                    findings["inconsistent"].append({"code": "PROJECT_INPUT_NOT_LABELLED", "message": location})
+            elif status != "verified":
+                findings["unsupported"].append({"code": "CLAIM_UNSUPPORTED_EVIDENCE", "message": location})
+            source = str(ref.source)
+            if source and not re.match(r"^[a-z][a-z0-9+.-]*://", source, re.I) and not Path(source).is_file():
+                findings["missing"].append({"code": "CLAIM_SOURCE_MISSING", "message": f"{location}: {source}"})
+            if ref.source_hash and current_source_hash and ref.source_hash != current_source_hash:
+                findings["stale"].append({"code": "CLAIM_SOURCE_STALE", "message": location})
+    return findings
 
 
 def _addresses(proposal: ScopeProposal) -> dict[str, tuple[str, ...]]:
@@ -30,6 +68,9 @@ def validate_proposal(proposal: ScopeProposal, *, current_source_hash: str | Non
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     decisions: list[dict[str, str]] = []
+    claim_findings = _claim_findings(proposal, current_source_hash=current_source_hash)
+    for category, entries in claim_findings.items():
+        errors.extend(entries)
     if proposal.environment not in {"UAT", "PRD"}:
         errors.append({"code": "ENVIRONMENT_INVALID", "message": "environment must be UAT or PRD"})
     if current_source_hash and proposal.source_hash != current_source_hash:
@@ -79,7 +120,11 @@ def validate_proposal(proposal: ScopeProposal, *, current_source_hash: str | Non
     output = scan_output(template_text)
     if output["guidance"]: errors.append({"code": "GUIDANCE_REMAINS", "message": "template guidance remains"})
     if output["placeholders"]: errors.append({"code": "PLACEHOLDER_REMAINS", "message": ", ".join(output["placeholders"][:5])})
+    claim_count = len(_claim_refs(proposal))
+    supported_claims = claim_count - sum(len(entries) for entries in claim_findings.values())
     result = {"status": "BLOCKED" if errors else "READY", "errors": errors, "warnings": warnings,
-              "decision_required": decisions}
+              "decision_required": decisions, "claim_findings": claim_findings,
+              "claim_coverage": {"claims": claim_count, "supported": max(0, supported_claims),
+                                 "coverage": (supported_claims / claim_count if claim_count else 1.0)}}
     proposal.validation = result
     return result

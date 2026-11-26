@@ -118,6 +118,7 @@ class SourceRef:
     anchor: str | None = None
     status: str | None = None
     excerpt: str | None = None
+    source_hash: str | None = None
 
     def __post_init__(self) -> None:
         if not self.kind or not self.label or not self.source:
@@ -125,6 +126,31 @@ class SourceRef:
 
     def to_dict(self) -> dict[str, Any]:
         return _clean(asdict(self))
+
+
+@dataclass(frozen=True)
+class ClaimRef:
+    """A proposal statement and the provenance required to publish it."""
+
+    claim_id: str
+    text: str
+    source_refs: tuple[SourceRef, ...] = ()
+    factual: bool = True
+    section: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.claim_id or not self.text:
+            raise ValueError("ClaimRef requires claim_id and text")
+
+    @property
+    def project_input(self) -> bool:
+        return any(ref.kind.casefold().replace("_", "-") == "project-input"
+                   for ref in self.source_refs)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**_clean(asdict(self)),
+                "source_refs": [ref.to_dict() for ref in self.source_refs],
+                "provenance": "project input" if self.project_input else "CSA evidence"}
 
 
 @dataclass(frozen=True)
@@ -199,9 +225,11 @@ class ScopeItem:
     stakeholders: tuple[str, ...] = ()
     source_refs: tuple[SourceRef, ...] = ()
     decision_required: bool = True
+    claims: tuple[ClaimRef, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {**_clean(asdict(self)), "source_refs": [ref.to_dict() for ref in self.source_refs]}
+        return {**_clean(asdict(self)), "source_refs": [ref.to_dict() for ref in self.source_refs],
+                "claims": [claim.to_dict() for claim in self.claims]}
 
 
 @dataclass(frozen=True)
@@ -289,6 +317,7 @@ class ScopeProposal:
     run_id: str | None = None
     output_hash: str | None = None
     validation: dict[str, Any] = field(default_factory=dict)
+    claims: list[ClaimRef] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.environment not in {"UAT", "PRD"}:
@@ -326,6 +355,7 @@ class ScopeProposal:
             "traceability": _clean(self.traceability),
             "run_id": self.run_id,
             "output_hash": self.output_hash,
+            "claims": [claim.to_dict() for claim in self.claims],
         }
         if include_state:
             value["state"] = self.state.value
@@ -343,6 +373,13 @@ class ScopeProposal:
         def source_ref(value: Mapping[str, Any]) -> SourceRef:
             return SourceRef(**{**value, "evidence_ids": tuple(value.get("evidence_ids", []))})
 
+        def claim_ref(value: Mapping[str, Any]) -> ClaimRef:
+            return ClaimRef(claim_id=str(value.get("claim_id", value.get("id", ""))),
+                            text=str(value.get("text", value.get("claim", ""))),
+                            source_refs=tuple(source_ref(ref) for ref in value.get("source_refs", [])),
+                            factual=bool(value.get("factual", True)),
+                            section=str(value.get("section", "")))
+
         groups = [HostGroup(**{**item, "hosts": tuple(item.get("hosts", [])),
                                "source_refs": tuple(source_ref(ref) for ref in item.get("source_refs", []))})
                   for item in value.get("host_groups", [])]
@@ -354,7 +391,8 @@ class ScopeProposal:
                                       "depends_on": tuple(item.get("depends_on", [])),
                                       "task": tuple(item.get("task", [])), "why": tuple(item.get("why", [])),
                                       "outcome": tuple(item.get("outcome", [])),
-                                      "stakeholders": tuple(item.get("stakeholders", []))}))
+                                      "stakeholders": tuple(item.get("stakeholders", [])),
+                                      "claims": tuple(claim_ref(claim) for claim in item.get("claims", []))}))
         open_items = [OpenItem(**{**item, "source_refs": tuple(source_ref(ref) for ref in item.get("source_refs", []))})
                       for item in value.get("open_items", [])]
         project_inputs = [ProjectInput(
@@ -371,5 +409,6 @@ class ScopeProposal:
                    document_fields=dict(value.get("document_fields", {})),
                    traceability=list(value.get("traceability", [])), state=state,
                    run_id=value.get("run_id"), output_hash=value.get("output_hash"),
-                   validation=dict(value.get("validation", {})))
+                   validation=dict(value.get("validation", {})),
+                   claims=[claim_ref(claim) for claim in value.get("claims", [])])
 

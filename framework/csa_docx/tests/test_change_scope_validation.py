@@ -1,4 +1,4 @@
-from csa_docx.change_scope.contract import ScopeProposal, HostGroup, ScopeItem
+from csa_docx.change_scope.contract import ScopeProposal, HostGroup, ScopeItem, ClaimRef
 from csa_docx.change_scope.validate import validate_proposal
 from csa_docx.change_scope.contract import ChangeScopeContext, SourceFact, SourceRef
 from csa_docx.change_scope.draft import map_catalogue_items
@@ -52,3 +52,38 @@ def test_appendix_addresses_must_match_item():
                       traceability=[{"item_id": "UR1.1", "addresses": ["B2"]}])
     result = validate_proposal(p)
     assert any(x["code"] == "TRACEABILITY_MISMATCH" for x in result["errors"])
+
+
+def test_valid_claim_has_evidence_coverage(tmp_path):
+    source = tmp_path / "evidence.csv"
+    source.write_text("E1,verified\n")
+    ref = SourceRef("CSA", "CSA evidence", str(source), ("E1",), anchor="@H1",
+                    status="VERIFIED", source_hash="sha256:current")
+    p = ScopeProposal("x", "UAT", "Demo", "sha256:a", "sha256:b",
+                      claims=[ClaimRef("C1", "The host is in scope.", (ref,))])
+    result = validate_proposal(p, current_source_hash="sha256:current")
+    assert result["claim_coverage"] == {"claims": 1, "supported": 1, "coverage": 1.0}
+    assert not any(result["claim_findings"].values())
+
+
+def test_unsupported_claim_blocks_and_is_reported_separately(tmp_path):
+    source = tmp_path / "evidence.csv"
+    source.write_text("E1,unconfirmed\n")
+    ref = SourceRef("CSA", "CSA evidence", str(source), ("E1",), status="UNCONFIRMED")
+    p = ScopeProposal("x", "UAT", "Demo", "sha256:a", "sha256:b",
+                      claims=[ClaimRef("C1", "An unsupported statement.", (ref,))])
+    result = validate_proposal(p)
+    assert result["status"] == "BLOCKED"
+    assert result["claim_findings"]["unsupported"][0]["code"] == "CLAIM_UNSUPPORTED_EVIDENCE"
+
+
+def test_stale_claim_source_hash_blocks(tmp_path):
+    source = tmp_path / "evidence.csv"
+    source.write_text("E1,old\n")
+    ref = SourceRef("CSA", "CSA evidence", str(source), ("E1",), status="VERIFIED",
+                    source_hash="sha256:old")
+    p = ScopeProposal("x", "UAT", "Demo", "sha256:a", "sha256:b",
+                      claims=[ClaimRef("C1", "A stale statement.", (ref,))])
+    result = validate_proposal(p, current_source_hash="sha256:new")
+    assert result["status"] == "BLOCKED"
+    assert result["claim_findings"]["stale"][0]["code"] == "CLAIM_SOURCE_STALE"
