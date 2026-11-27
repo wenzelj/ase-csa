@@ -1,6 +1,7 @@
 """Build a Change Scope DOCX from a validated proposal."""
 from __future__ import annotations
 import copy, hashlib, shutil, tempfile
+import re
 from pathlib import Path
 from typing import Any
 from .contract import ScopeProposal, LifecycleState
@@ -165,6 +166,11 @@ def _replace_in_docx(path: Path, replacements: dict[str, str], remove_guidance: 
             if replacements.get("[UAT / PRD]") == "UAT"
             else "A separate Change Scope Options document covers the UAT environment.",
         )
+        def catalogue_ids(match: re.Match[str]) -> str:
+            return ", ".join(token.strip() for token in match.group(1).split(","))
+        value = re.sub(r"\[((?:UR|SR)\d+(?:\.\d+)?(?:\s*,\s*(?:UR|SR)\d+(?:\.\d+)?)+)\]",
+                       catalogue_ids, value)
+        value = re.sub(r"\[((?:UR|SR)\d+(?:\.\d+)?)\]", r"\1", value)
         return value
     for paragraph in list(doc.paragraphs):
         text = paragraph.text
@@ -209,10 +215,14 @@ def build_scope_docx(proposal: ScopeProposal, template_path: str | Path, output_
         scratch = Path(temp.name)
     try:
         shutil.copy2(template, scratch)
+        host_count = sum(len(group.hosts) for group in proposal.host_groups)
+        sites = ", ".join(sorted({group.site for group in proposal.host_groups if group.site}))
+        explicit_host_count = proposal.document_fields.get("host_count")
+        explicit_sites = proposal.document_fields.get("sites")
         fields = {"[System Name]": proposal.system_name, "[ System   Name ]": proposal.system_name,
                   "[UAT / PRD]": proposal.environment, "[ UAT / PRD ]": proposal.environment,
-                  "[n]": str(proposal.document_fields.get("host_count", "TBC")),
-                  "[sites]": str(proposal.document_fields.get("sites", "TBC"))}
+                  "[n]": str(explicit_host_count if explicit_host_count not in (None, "") else host_count or "TBC"),
+                  "[sites]": str(explicit_sites if explicit_sites not in (None, "") else sites or "TBC")}
         fields.update({f"[{k}]": str(v) for k, v in proposal.document_fields.items()})
         for project_input in proposal.project_inputs:
             value = "TBC" if project_input.value in (None, "") else str(project_input.value)
@@ -228,6 +238,15 @@ def build_scope_docx(proposal: ScopeProposal, template_path: str | Path, output_
         for block in manifest.blocks:
             for placeholder in block.placeholders:
                 fields.setdefault(placeholder, _default_placeholder_value(placeholder, proposal))
+        # The template uses bracketed UR/SR identifiers in fixed explanatory
+        # text (including comma-separated lists). These are catalogue labels,
+        # not unresolved customer inputs, so preserve the identifiers as text
+        # in a reviewable draft.
+        for placeholder in {field.placeholder for field in manifest.fields}:
+            inner = placeholder[1:-1].strip() if placeholder.startswith("[") and placeholder.endswith("]") else ""
+            tokens = [token.strip() for token in inner.split(",")]
+            if tokens and all(re.fullmatch(r"(?:UR|SR)\d+(?:\.\d+)?", token) for token in tokens):
+                fields[placeholder] = ", ".join(tokens)
         _replace_in_docx(scratch, fields)
         document = __import__('docx').Document(scratch)
         _populate_host_group_table(document, proposal)
@@ -236,6 +255,10 @@ def build_scope_docx(proposal: ScopeProposal, template_path: str | Path, output_
         _populate_open_items_table(document, proposal)
         _populate_appendix_table(document, proposal)
         document.save(scratch)
+        # Table population can restore fixed catalogue-ID placeholders from
+        # prototype rows; run the same deterministic replacement pass once
+        # after table materialisation as well.
+        _replace_in_docx(scratch, fields)
         document = __import__('docx').Document(scratch)
         texts = [p.text for p in document.paragraphs]
         texts += [p.text for table in document.tables for row in table.rows for cell in row.cells for p in cell.paragraphs]
