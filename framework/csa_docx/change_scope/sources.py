@@ -70,6 +70,14 @@ def _fact_groups(facts: Mapping[str, Any], *, source: Path,
             values = [{"name": name, "value": value} for name, value in values.items()]
         for index, value in enumerate(values or (), 1):
             item = value if isinstance(value, Mapping) else {"value": value}
+            # Rating rows commonly keep their CSA reference fields inside the
+            # value object.  Promote those fields to the fact provenance so
+            # catalogue mapping cannot lose the evidence IDs.
+            if key == "csa_ratings" and isinstance(item.get("value"), Mapping):
+                rating_value = item["value"]
+                if not (item.get("source_refs") or item.get("provenance") or
+                        item.get("evidence_ids") or item.get("evidence_id")):
+                    item = {**item, **rating_value}
             add(key, str(item.get("name") or item.get("id") or f"{key}-{index:02d}"),
                 item.get("value", value), item, str(item.get("status") or "UNKNOWN"))
     for group in host_groups:

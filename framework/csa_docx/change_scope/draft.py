@@ -192,7 +192,14 @@ def map_catalogue_items(context: ChangeScopeContext,
     by_item: dict[str, dict[str, Any]] = {}
     for mapping in mappings or ():
         if isinstance(mapping, Mapping) and mapping.get("item_id"):
-            by_item[str(mapping["item_id"])] = dict(mapping)
+            record = dict(mapping)
+            requirement_ids = record.get("requirement_ids",
+                                        record.get("requirement_id", record.get("sep_ids", ())))
+            if isinstance(requirement_ids, str):
+                requirement_ids = (requirement_ids,)
+            record["requirement_ids"] = tuple(str(req) for req in (requirement_ids or ()) if req)
+            record.setdefault("sep_ids", record["requirement_ids"])
+            by_item[str(mapping["item_id"])] = record
     for fact in context.fact_groups.get("csa_ratings", ()):
         if not isinstance(fact.value, Mapping):
             continue
@@ -202,11 +209,18 @@ def map_catalogue_items(context: ChangeScopeContext,
             item_ids = (item_ids,)
         for item_id in item_ids or ():
             rating = str(value.get("rating", ""))
+            requirement_ids = value.get("requirement_ids", value.get("requirement_id", fact.name))
+            if isinstance(requirement_ids, str):
+                requirement_ids = (requirement_ids,)
+            requirement_ids = tuple(str(req) for req in (requirement_ids or ()) if req)
             by_item.setdefault(str(item_id), {
                 "item_id": str(item_id),
                 "applicability": "N/A: CSA rating is Not Applicable" if rating.casefold() in {"n/a", "not applicable"} else "Applies",
                 "reason": f"CSA requirement {fact.name} is rated {rating}." if rating else f"CSA requirement {fact.name} is mapped.",
-                "sep_ids": (str(value.get("requirement_id", fact.name)),),
+                "section": str(value.get("section") or value.get("section_id") or ""),
+                "rating": rating,
+                "requirement_ids": requirement_ids,
+                "sep_ids": requirement_ids,
                 "source_refs": fact.source_refs,
                 "decision_required": False,
             })
@@ -223,11 +237,14 @@ def map_catalogue_items(context: ChangeScopeContext,
             if item.applicability.casefold().startswith("applies") and not mapped:
                 reason = (reason + " " if reason else "") + \
                     "Confirm the applicable accepted CSA host groups."
+            if not item.sep_ids:
+                reason = (reason + " " if reason else "") + \
+                    "CSA traceability is unknown; confirm the requirement reference."
             updated.append(ScopeItem(
                 **{**item.__dict__, "applicability": applicability, "host_groups": host_groups,
                    "reason": reason, "decision_required": decision_required}))
             continue
-        raw_refs = tuple(mapping.get("source_refs", ()))
+        raw_refs = tuple(mapping.get("source_refs", ())) or item.source_refs
         refs = tuple(ref if isinstance(ref, SourceRef) else SourceRef(
             kind=str(ref["kind"]), label=str(ref["label"]), source=str(ref["source"]),
             evidence_ids=tuple(ref.get("evidence_ids", ())), anchor=ref.get("anchor"),
@@ -242,10 +259,11 @@ def map_catalogue_items(context: ChangeScopeContext,
             applicability = "Decision required"
             reason = (reason + " " if reason else "") + \
                 "Confirm the applicable accepted CSA host groups."
+        sep_ids = tuple(str(value) for value in mapping.get("sep_ids", item.sep_ids) if value)
         updated.append(ScopeItem(
             **{**item.__dict__, "applicability": applicability,
                "reason": reason,
-               "sep_ids": tuple(mapping.get("sep_ids", item.sep_ids)),
+               "sep_ids": sep_ids,
                "host_groups": host_groups,
                "source_refs": refs,
                "decision_required": decision_required}))
@@ -274,6 +292,20 @@ def map_catalogue_items(context: ChangeScopeContext,
             decision_required=not mapped))
         next_id += 1
     proposal.items = updated
+    proposal.traceability = []
+    for item in proposal.items:
+        mapping = by_item.get(item.item_id, {})
+        refs = [ref.to_dict() for ref in item.source_refs]
+        proposal.traceability.append({
+            "item_id": item.item_id,
+            "section": str(mapping.get("section") or ""),
+            "requirement_ids": list(mapping.get("requirement_ids", item.sep_ids)),
+            "sep_ids": list(item.sep_ids),
+            "rating": mapping.get("rating"),
+            "source_refs": refs,
+            "status": "MAPPED" if item.sep_ids else "UNKNOWN",
+            "decision_required": item.decision_required or not item.sep_ids,
+        })
     return proposal
 
 
@@ -361,6 +393,13 @@ def resolve_appendix_traceability(context: ChangeScopeContext,
     """Resolve catalogue-to-CSA traceability from item and rating evidence."""
     items = proposal.items if proposal is not None else []
     values = [{"item_id": item.item_id, "sep_ids": list(item.sep_ids),
+               "section": next((row.get("section", "") for row in proposal.traceability
+                                if row.get("item_id") == item.item_id), ""),
+               "requirement_ids": next((row.get("requirement_ids", list(item.sep_ids))
+                                        for row in proposal.traceability
+                                        if row.get("item_id") == item.item_id), list(item.sep_ids)),
+               "rating": next((row.get("rating") for row in proposal.traceability
+                               if row.get("item_id") == item.item_id), None),
                "source_refs": [ref.to_dict() for ref in item.source_refs]}
               for item in items]
     refs = [ref for item in items for ref in item.source_refs]
