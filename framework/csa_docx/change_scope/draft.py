@@ -1,5 +1,7 @@
 """Bounded ChangeScope drafting contract; model transport is supplied by caller."""
 from __future__ import annotations
+from datetime import datetime, timezone
+import uuid
 import re
 from typing import Any, Callable, Mapping
 from .contract import (ChangeScopeContext, ScopeProposal, ScopeItem, SourceRef,
@@ -163,6 +165,21 @@ def _verified_dependency(fact: Any) -> bool:
             all((ref.status or "").casefold() == "verified" for ref in fact.source_refs))
 
 
+def _accepted_host_groups(context: ChangeScopeContext, values: Any) -> tuple[tuple[str, ...], bool]:
+    """Return requested group IDs only when every ID is an accepted CSA group."""
+    if isinstance(values, str):
+        values = (values,)
+    requested = tuple(str(value) for value in (values or ()) if str(value))
+    accepted = {group.group_id for group in context.host_groups}
+    if not requested or any(group_id not in accepted for group_id in requested):
+        return (), False
+    return tuple(dict.fromkeys(requested)), True
+
+
+def _requires_host_group_decision(applicability: str, host_groups: tuple[str, ...]) -> bool:
+    return applicability.casefold().startswith("applies") and not host_groups
+
+
 def map_catalogue_items(context: ChangeScopeContext,
                         proposal: ScopeProposal) -> ScopeProposal:
     """Join CSA ratings and verified dependencies to the catalogue skeleton.
@@ -198,20 +215,40 @@ def map_catalogue_items(context: ChangeScopeContext,
     for item in proposal.items:
         mapping = by_item.get(item.item_id)
         if not mapping:
-            updated.append(item)
+            host_groups, mapped = _accepted_host_groups(context, item.host_groups)
+            decision_required = item.decision_required or _requires_host_group_decision(
+                item.applicability, host_groups)
+            applicability = "Decision required" if decision_required and item.applicability.casefold().startswith("applies") else item.applicability
+            reason = item.reason
+            if item.applicability.casefold().startswith("applies") and not mapped:
+                reason = (reason + " " if reason else "") + \
+                    "Confirm the applicable accepted CSA host groups."
+            updated.append(ScopeItem(
+                **{**item.__dict__, "applicability": applicability, "host_groups": host_groups,
+                   "reason": reason, "decision_required": decision_required}))
             continue
         raw_refs = tuple(mapping.get("source_refs", ()))
         refs = tuple(ref if isinstance(ref, SourceRef) else SourceRef(
             kind=str(ref["kind"]), label=str(ref["label"]), source=str(ref["source"]),
             evidence_ids=tuple(ref.get("evidence_ids", ())), anchor=ref.get("anchor"),
             status=ref.get("status"), excerpt=ref.get("excerpt")) for ref in raw_refs)
+        applicability = str(mapping.get("applicability", item.applicability))
+        host_groups, mapped = _accepted_host_groups(
+            context, mapping.get("host_groups", item.host_groups))
+        decision_required = bool(mapping.get("decision_required", False))
+        reason = str(mapping.get("reason", item.reason))
+        if applicability.casefold().startswith("applies") and not mapped:
+            decision_required = True
+            applicability = "Decision required"
+            reason = (reason + " " if reason else "") + \
+                "Confirm the applicable accepted CSA host groups."
         updated.append(ScopeItem(
-            **{**item.__dict__, "applicability": str(mapping.get("applicability", item.applicability)),
-               "reason": str(mapping.get("reason", item.reason)),
+            **{**item.__dict__, "applicability": applicability,
+               "reason": reason,
                "sep_ids": tuple(mapping.get("sep_ids", item.sep_ids)),
-               "host_groups": tuple(mapping.get("host_groups", item.host_groups)),
+               "host_groups": host_groups,
                "source_refs": refs,
-               "decision_required": bool(mapping.get("decision_required", False))}))
+               "decision_required": decision_required}))
 
     next_id = 12
     for fact in context.fact_groups.get("dependencies", ()):
@@ -224,13 +261,17 @@ def map_catalogue_items(context: ChangeScopeContext,
             continue
         while f"SR{next_id}" in {item.item_id for item in updated}:
             next_id += 1
+        host_groups, mapped = _accepted_host_groups(context, value.get("host_groups", ()))
+        applicability = "Applies" if mapped else "Decision required"
+        reason = f"Verified dependency {dependency} is outside SR1-SR11."
+        if not mapped:
+            reason += " Confirm the applicable accepted CSA host groups."
         updated.append(ScopeItem(
-            item_id=f"SR{next_id}", title=dependency, applicability="Applies",
-            reason=f"Verified dependency {dependency} is outside SR1-SR11.",
-            host_groups=tuple(value.get("host_groups", ())), depends_on=(dependency,),
+            item_id=f"SR{next_id}", title=dependency, applicability=applicability,
+            reason=reason, host_groups=host_groups, depends_on=(dependency,),
             operational_impact=str(value.get("operational_impact", "")),
             stakeholders=tuple(value.get("stakeholders", ())), source_refs=fact.source_refs,
-            decision_required=False))
+            decision_required=not mapped))
         next_id += 1
     proposal.items = updated
     return proposal
@@ -331,39 +372,119 @@ def resolve_appendix_traceability(context: ChangeScopeContext,
                                       f"Confirm CSA SEP traceability for {item.item_id}."))
     return _resolution("appendix-traceability", values, refs, decisions)
 
-def _refs(values: list[Mapping[str, Any]], allowed: set[str]) -> tuple[SourceRef, ...]:
+def _refs(values: list[Mapping[str, Any]], allowed: set[str],
+          authoritative: Mapping[str, SourceRef] | None = None) -> tuple[SourceRef, ...]:
     result = []
     for value in values:
         ids = tuple(value.get("evidence_ids", ()))
         if any(item not in allowed for item in ids):
             raise ValueError("unsupported evidence reference")
+        if authoritative and ids:
+            references = {authoritative.get(item) for item in ids}
+            if None in references or len(references) != 1:
+                raise ValueError("unsupported evidence reference")
+            result.append(next(iter(references)))
+            continue
         result.append(SourceRef(kind=str(value["kind"]), label=str(value["label"]), source=str(value["source"]),
-                                evidence_ids=ids, anchor=value.get("anchor"), status=value.get("status"),
+                                evidence_ids=ids, anchor=value.get("anchor"), status=None,
                                 excerpt=value.get("excerpt")))
     return tuple(result)
+
+
+def _draft_input(context: ChangeScopeContext, proposal: ScopeProposal,
+                 batch: str, allowed: set[str]) -> dict[str, Any]:
+    """Build the smallest model input for one ChangeScope item batch."""
+    batch_key = batch.casefold().strip()
+    selected = [item for item in proposal.items if (
+        item.item_id.casefold() == batch_key or
+        item.item_id.casefold().startswith(batch_key + ".") or
+        (not batch_key[-1:].isdigit() and item.item_id.casefold().startswith(batch_key)))]
+    selected_ids = {eid for item in selected for ref in item.source_refs
+                    for eid in ref.evidence_ids}
+    refs = [ref for ref in context.source_refs
+            if not ref.evidence_ids or selected_ids.intersection(ref.evidence_ids)]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for name, facts in context.fact_groups.items():
+        relevant = [fact.to_dict() for fact in facts
+                    if not fact.source_refs or any(
+                        selected_ids.intersection(ref.evidence_ids) for ref in fact.source_refs)]
+        if relevant:
+            groups[name] = relevant
+    return {
+        "batch": batch,
+        "requirements": context.facts.get("draft_guidance", context.facts.get("guidance", {})),
+        "context": {"project_key": context.project_key, "environment": context.environment,
+                    "system_name": context.system_name,
+                    "source_refs": [ref.to_dict() for ref in refs
+                                    if not ref.evidence_ids or set(ref.evidence_ids) <= allowed],
+                    "fact_groups": groups},
+        "items": [item.to_dict() for item in selected],
+    }
+
+
+def _run_record(batch: str, state: str, run_id: str, **extra: Any) -> dict[str, Any]:
+    return {"run_id": run_id, "batch": batch, "state": state,
+            "recorded_at": datetime.now(timezone.utc).isoformat(), **extra}
 
 def draft_scope_batch(context: ChangeScopeContext, proposal: ScopeProposal, batch: str,
                       model: Callable[[Mapping[str, Any]], Mapping[str, Any]],
                       *, allowed_evidence_ids: set[str] | None = None) -> ScopeProposal:
-    """Ask a caller-provided model for one bounded JSON batch, never a DOCX."""
-    allowed = allowed_evidence_ids or {eid for ref in context.source_refs for eid in ref.evidence_ids}
+    """Ask a caller-provided model for one bounded JSON batch, never a DOCX.
+
+    Run records live in document_fields so they survive serialisation without
+    changing the ChangeScope contract or evidence status.
+    """
+    if not isinstance(batch, str) or not batch.strip():
+        raise ValueError("draft batch is required")
+    batch = batch.strip()
+    batch_key = batch.casefold()
+    allowed = ({eid for ref in context.source_refs for eid in ref.evidence_ids}
+               if allowed_evidence_ids is None else set(allowed_evidence_ids))
+    authoritative = {eid: ref for ref in context.source_refs for eid in ref.evidence_ids
+                     if eid in allowed}
+    run_id = str(uuid.uuid4())
+    runs = proposal.document_fields.setdefault("draft_runs", [])
+    if not isinstance(runs, list):
+        runs = proposal.document_fields["draft_runs"] = []
+    runs.append(_run_record(batch, "running", run_id))
+    proposal.run_id = run_id
     proposal.transition(LifecycleState.DRAFTING)
-    payload = model({"batch": batch, "context": context.to_dict(), "proposal": proposal.to_dict()})
-    if not isinstance(payload, Mapping) or payload.get("batch") not in (None, batch):
-        proposal.state = LifecycleState.FAILED
-        raise ValueError("malformed ChangeScope draft output")
-    for raw in payload.get("items", []):
-        item = ScopeItem(item_id=str(raw["item_id"]), title=str(raw["title"]),
-                         applicability=str(raw.get("applicability", "Decision required")),
-                         reason=str(raw.get("reason", "")), sep_ids=tuple(raw.get("sep_ids", ())),
-                         host_groups=tuple(raw.get("host_groups", ())), depends_on=tuple(raw.get("depends_on", ())),
-                         option=raw.get("option"), task=tuple(raw.get("task", ())), why=tuple(raw.get("why", ())),
-                         outcome=tuple(raw.get("outcome", ())), effort=str(raw.get("effort", "")),
-                         operational_impact=str(raw.get("operational_impact", "")),
-                         stakeholders=tuple(raw.get("stakeholders", ())),
-                         source_refs=_refs(list(raw.get("source_refs", ())), allowed),
-                         decision_required=bool(raw.get("decision_required", True)))
-        proposal.items = [old for old in proposal.items if old.item_id != item.item_id] + [item]
-    proposal.document_fields.update(dict(payload.get("document_fields", {})))
-    proposal.transition(LifecycleState.DRAFT_READY)
+    try:
+        payload = model(_draft_input(context, proposal, batch, allowed))
+        if not isinstance(payload, Mapping) or payload.get("batch") not in (None, batch):
+            raise ValueError("malformed ChangeScope draft output")
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, list):
+            raise ValueError("structured ChangeScope draft output requires an items list")
+        updates = []
+        for raw in raw_items:
+            if not isinstance(raw, Mapping) or "item_id" not in raw or "title" not in raw:
+                raise ValueError("malformed ChangeScope draft item")
+            item_id = str(raw["item_id"])
+            if (item_id.casefold() != batch_key and
+                    not item_id.casefold().startswith(batch_key + ".") and
+                    (batch_key[-1:].isdigit() or not item_id.casefold().startswith(batch_key))):
+                raise ValueError("draft output is outside the requested batch")
+            item = ScopeItem(item_id=item_id, title=str(raw["title"]),
+                             applicability=str(raw.get("applicability", "Decision required")),
+                             reason=str(raw.get("reason", "")), sep_ids=tuple(raw.get("sep_ids", ())),
+                             host_groups=tuple(raw.get("host_groups", ())), depends_on=tuple(raw.get("depends_on", ())),
+                             option=raw.get("option"), task=tuple(raw.get("task", ())), why=tuple(raw.get("why", ())),
+                             outcome=tuple(raw.get("outcome", ())), effort=str(raw.get("effort", "")),
+                             operational_impact=str(raw.get("operational_impact", "")),
+                             stakeholders=tuple(raw.get("stakeholders", ())),
+                             source_refs=_refs(list(raw.get("source_refs", ())), allowed, authoritative),
+                             decision_required=bool(raw.get("decision_required", True)))
+            updates.append(item)
+        update_ids = {item.item_id for item in updates}
+        proposal.items = [old for old in proposal.items if old.item_id not in update_ids] + updates
+        proposal.document_fields.update(dict(payload.get("document_fields", {})))
+        proposal.transition(LifecycleState.DRAFT_READY)
+        runs[-1].update(_run_record(batch, "succeeded", run_id, item_count=len(updates)))
+    except BaseException as exc:
+        if proposal.state == LifecycleState.DRAFTING:
+            proposal.state = LifecycleState.FAILED
+        runs[-1].update(_run_record(batch, "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
+                                    run_id, error=str(exc)))
+        raise
     return proposal

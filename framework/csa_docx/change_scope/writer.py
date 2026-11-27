@@ -111,8 +111,11 @@ def _populate_catalogue_table(document: Any, proposal: ScopeProposal) -> None:
         applicability = item.applicability
         if item.reason:
             applicability = f"{applicability}: {item.reason}"
+        host_groups = ", ".join(item.host_groups)
+        if not host_groups and item.applicability.casefold().startswith("decision required"):
+            host_groups = "Decision required: confirm CSA host groups"
         rows.append((item.item_id, item.title, applicability,
-                     ", ".join(item.host_groups), ", ".join(item.depends_on) or "None",
+                     host_groups, ", ".join(item.depends_on) or "None",
                      item.effort, ", ".join(item.stakeholders)))
     _replace_table_rows(table, rows)
 

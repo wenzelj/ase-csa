@@ -1,6 +1,8 @@
 from pathlib import Path
 from docx import Document
-from csa_docx.change_scope.contract import ScopeProposal, ScopeItem, HostGroup, SourceRef, LifecycleState
+from csa_docx.change_scope.contract import (ChangeScopeContext, ScopeProposal, ScopeItem,
+                                             HostGroup, SourceRef, LifecycleState)
+from csa_docx.change_scope.draft import map_catalogue_items
 from csa_docx.change_scope.template_manifest import build_template_manifest
 from csa_docx.change_scope.writer import build_scope_docx
 
@@ -49,3 +51,46 @@ def test_writer_preserves_explicit_host_summary_fields(tmp_path):
     text = " ".join(p.text for p in Document(out).paragraphs)
     assert "Hosts: 99" in text
     assert "Sites: Explicit site" in text
+
+
+def test_catalogue_host_groups_use_only_accepted_csa_groups():
+    groups = [HostGroup("G01"), HostGroup("G02")]
+    context = ChangeScopeContext("x", "UAT", "Demo", "a.docx", "a", "t.docx", "b",
+                                 host_groups=groups,
+                                 facts={"catalogue_mappings": [
+                                     {"item_id": "SR1", "applicability": "Applies",
+                                      "host_groups": ["G02"]},
+                                     {"item_id": "SR2", "applicability": "Applies",
+                                      "host_groups": ["G99"]},
+                                 ]})
+    proposal = ScopeProposal("x", "UAT", "Demo", "a", "b",
+                             host_groups=groups,
+                             items=[ScopeItem("SR1", "DNS"), ScopeItem("SR2", "NTP")])
+
+    result = map_catalogue_items(context, proposal)
+
+    assert result.items[0].host_groups == ("G02",)
+    assert not result.items[0].decision_required
+    assert result.items[1].host_groups == ()
+    assert result.items[1].applicability == "Decision required"
+    assert result.items[1].decision_required
+
+
+def test_catalogue_writer_labels_unmapped_host_groups_as_decision_required(tmp_path):
+    template = tmp_path / "template.docx"; out = tmp_path / "output.docx"
+    doc = Document()
+    table = doc.add_table(rows=2, cols=7)
+    for cell, value in zip(table.rows[0].cells,
+                           ("SR", "Title", "Applicability", "Host Groups", "Bundled With", "Effort", "Operating Team")):
+        cell.text = value
+    doc.save(template)
+    proposal = ScopeProposal("demo", "UAT", "Demo", "sha256:source",
+                             build_template_manifest(template).template_hash,
+                             items=[ScopeItem("SR1", "DNS", "Decision required",
+                                              reason="Confirm the applicable accepted CSA host groups.")])
+    proposal.state = LifecycleState.READY_TO_BUILD
+
+    build_scope_docx(proposal, template, out)
+
+    row = Document(out).tables[0].rows[1]
+    assert row.cells[3].text == "Decision required: confirm CSA host groups"
