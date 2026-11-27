@@ -11,6 +11,52 @@ _STANDARD_CATALOGUE = ("UR1.1", "UR1.2", "UR1.3", "UR3.1", "UR3.2", "UR3.3", "UR
                        *[f"SR{i}" for i in range(1, 12)])
 
 
+def _missing_value(value: Any) -> bool:
+    while isinstance(value, dict) and "value" in value:
+        value = value["value"]
+    return value in (None, "", []) or (isinstance(value, str) and value.strip().casefold().startswith("tbc"))
+
+
+def unresolved_value_classes(proposal: ScopeProposal, *, template_text: str = "") -> dict[str, list[dict[str, str]]]:
+    """Classify unresolved values without making a project decision for them."""
+    project_inputs: list[dict[str, str]] = []
+    csa_not_established: list[dict[str, str]] = []
+    template_guidance: list[dict[str, str]] = []
+
+    for value in proposal.project_inputs:
+        if _missing_value(value.value):
+            project_inputs.append({"field": value.field_name, "code": "PROJECT_INPUT_UNRESOLVED",
+                                   "message": f"Provide {value.field_name.replace('_', ' ')}."})
+
+    for item in proposal.items:
+        applicability = item.applicability.strip().casefold()
+        if item.decision_required or applicability.startswith("decision required"):
+            csa_not_established.append({"field": item.item_id, "code": "CSA_MAPPING_UNRESOLVED",
+                                        "message": f"CSA catalogue mapping for {item.item_id} is not established."})
+        elif not item.sep_ids:
+            row = next((row for row in proposal.traceability
+                        if isinstance(row, dict) and row.get("item_id") == item.item_id), {})
+            if row.get("decision_required") or str(row.get("status", "")).casefold() == "unknown":
+                csa_not_established.append({"field": item.item_id, "code": "CSA_MAPPING_UNRESOLVED",
+                                            "message": f"CSA traceability for {item.item_id} is not established."})
+
+    for row in proposal.traceability:
+        if not isinstance(row, dict):
+            continue
+        item_id = str(row.get("item_id", ""))
+        if item_id and (row.get("decision_required") or str(row.get("status", "")).casefold() == "unknown"):
+            if not any(entry["field"] == item_id for entry in csa_not_established):
+                csa_not_established.append({"field": item_id, "code": "CSA_MAPPING_UNRESOLVED",
+                                            "message": f"CSA traceability for {item_id} is not established."})
+
+    output = scan_output(template_text)
+    for value in output["guidance"] + output["placeholders"]:
+        template_guidance.append({"field": value, "code": "TEMPLATE_GUIDANCE_REMAINS",
+                                  "message": "Template guidance requires review before issue."})
+    return {"project_inputs": project_inputs, "csa_not_established": csa_not_established,
+            "template_guidance": template_guidance}
+
+
 def _supported_ref(ref: Any) -> bool:
     status = (ref.status or "").casefold()
     kind = ref.kind.casefold().replace("_", "-")
@@ -160,6 +206,9 @@ def validate_proposal(proposal: ScopeProposal, *, current_source_hash: str | Non
         errors.append({"code": "CREDENTIAL_TEXT", "message": "credential-like text is not permitted"})
     open_item_result = validate_open_items(proposal, template_text=template_text)
     errors.extend(open_item_result["errors"])
+    unresolved = unresolved_value_classes(proposal, template_text=template_text)
+    for entry in unresolved["csa_not_established"]:
+        errors.append(entry)
     output = scan_output(template_text)
     if output["guidance"]: errors.append({"code": "GUIDANCE_REMAINS", "message": "template guidance remains"})
     if output["placeholders"]: errors.append({"code": "PLACEHOLDER_REMAINS", "message": ", ".join(output["placeholders"][:5])})
@@ -168,6 +217,7 @@ def validate_proposal(proposal: ScopeProposal, *, current_source_hash: str | Non
     result = {"status": "BLOCKED" if errors else "READY", "errors": errors, "warnings": warnings,
               "decision_required": decisions, "claim_findings": claim_findings,
               "open_items": open_item_result,
+              "unresolved": unresolved,
               "claim_coverage": {"claims": claim_count, "supported": max(0, supported_claims),
                                  "coverage": (supported_claims / claim_count if claim_count else 1.0)}}
     proposal.validation = result

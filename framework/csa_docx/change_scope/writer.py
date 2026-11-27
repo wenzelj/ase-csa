@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from .contract import ScopeProposal, LifecycleState
 from .template_manifest import build_template_manifest, scan_output
+from .validate import unresolved_value_classes
 
 def _default_placeholder_value(placeholder: str, proposal: ScopeProposal) -> str:
     low = placeholder.casefold()
@@ -219,9 +220,13 @@ def _replace_in_docx(path: Path, replacements: dict[str, str], remove_guidance: 
     doc.save(path)
 
 def build_scope_docx(proposal: ScopeProposal, template_path: str | Path, output_path: str | Path,
-                     *, confirm_overwrite: bool = False) -> Path:
+                     *, confirm_overwrite: bool = False, issued: bool = False) -> Path:
     if proposal.state not in {LifecycleState.READY_TO_BUILD, LifecycleState.DRAFT_READY}:
         raise ValueError(f"proposal is not ready to build: {proposal.state.value}")
+    unresolved = unresolved_value_classes(proposal)
+    if issued and unresolved["csa_not_established"]:
+        fields = ", ".join(entry["field"] for entry in unresolved["csa_not_established"])
+        raise ValueError(f"required CSA-derived mappings are unresolved: {fields}")
     template = Path(template_path).resolve(); output = Path(output_path).resolve()
     manifest = build_template_manifest(template)
     if proposal.template_hash != manifest.template_hash: raise ValueError("stale template manifest")
