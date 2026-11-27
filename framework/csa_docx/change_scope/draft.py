@@ -334,6 +334,7 @@ def resolve_executive_summary(context: ChangeScopeContext,
     if not dependencies:
         raw_dependencies = context.facts.get("dependencies", ())
         dependencies = list(raw_dependencies.values()) if isinstance(raw_dependencies, Mapping) else list(raw_dependencies or ())
+    operational = resolve_operational_dependencies(context)
     values = {"system_name": context.system_name, "environment": context.environment,
               "host_count": sum(len(group.hosts) for group in groups),
               "sites": sorted({group.site for group in groups if group.site}),
@@ -341,6 +342,7 @@ def resolve_executive_summary(context: ChangeScopeContext,
               "dependencies": dependencies,
               "current_state": dict(context.facts.get("executive_summary", {}))
               if isinstance(context.facts.get("executive_summary"), Mapping) else {}}
+    values["operational_dependencies"] = operational["values"]
     refs = list(context.source_refs)
     refs.extend(ref for group in groups for ref in group.source_refs)
     refs.extend(_fact_refs(context, "dependencies"))
@@ -350,6 +352,26 @@ def resolve_executive_summary(context: ChangeScopeContext,
     if not dependencies:
         decisions.append(_missing("dependencies", "Confirm assessed dependencies or record that none are evidenced."))
     return _resolution("executive-summary", values, refs, decisions)
+
+
+def resolve_operational_dependencies(context: ChangeScopeContext) -> dict[str, Any]:
+    """Resolve CSA-derived operational services without inventing gaps."""
+    names = ("dns", "time_synchronisation", "identity", "monitoring", "backup",
+             "remote_access", "enterprise_services")
+    values: dict[str, Any] = {}
+    refs: list[SourceRef] = []
+    decisions: list[dict[str, Any]] = []
+    for name in names:
+        facts = [fact for fact in context.fact_groups.get(name, ()) if fact.name != "unknown"]
+        values[name] = [fact.to_dict() for fact in facts]
+        refs.extend(ref for fact in facts for ref in fact.source_refs)
+        if not facts or all(fact.value in (None, "") for fact in facts):
+            decisions.append(_missing(name, f"Confirm {name.replace('_', ' ')}; the CSA does not establish it."))
+    return _resolution("operational-dependencies", values, refs, decisions)
+
+
+# Kept as a descriptive alias for callers that use the CSA terminology.
+resolve_operational_facts = resolve_operational_dependencies
 
 
 def resolve_host_groups(context: ChangeScopeContext) -> dict[str, Any]:

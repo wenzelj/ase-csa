@@ -94,3 +94,23 @@ def test_catalogue_writer_labels_unmapped_host_groups_as_decision_required(tmp_p
 
     row = Document(out).tables[0].rows[1]
     assert row.cells[3].text == "Decision required: confirm CSA host groups"
+
+
+def test_writer_populates_operational_dependency_and_qualifies_missing_value(tmp_path):
+    template = tmp_path / "template.docx"; out = tmp_path / "output.docx"
+    doc = Document()
+    doc.add_paragraph("DNS: [DNS]")
+    doc.add_paragraph("Backup: [Backup]")
+    doc.save(template)
+    proposal = ScopeProposal(
+        "demo", "PRD", "Demo", "sha256:source",
+        build_template_manifest(template).template_hash,
+        document_fields={"operational_dependencies": {
+            "dns": "AD-integrated DNS", "backup": None}})
+    proposal.state = LifecycleState.READY_TO_BUILD
+
+    build_scope_docx(proposal, template, out)
+
+    text = " ".join(p.text for p in Document(out).paragraphs)
+    assert "DNS: AD-integrated DNS" in text
+    assert "Backup: Not established in the Traction Scada CSA" in text

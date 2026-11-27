@@ -18,6 +18,19 @@ def _default_placeholder_value(placeholder: str, proposal: ScopeProposal) -> str
     if placeholder == "[n]": return str(host_count or "TBC")
     if placeholder == "[sites]": return sites or "TBC"
     if "host group ids" in low or placeholder == "[Groups]": return ", ".join(group.group_id for group in proposal.host_groups) or "TBC"
+    operational = proposal.document_fields.get("operational_dependencies", {})
+    if isinstance(operational, dict):
+        aliases = {"dns": ("dns", "name_resolution"),
+                   "time_synchronisation": ("time_synchronisation", "time synchron", "time", "ntp"),
+                   "identity": ("identity",), "monitoring": ("monitoring",),
+                   "backup": ("backup",), "remote_access": ("remote_access", "remote"),
+                   "enterprise_services": ("enterprise_services", "enterprise service", "enterprise")}
+        for name, keys in aliases.items():
+            if any(token in low for token in keys):
+                value = next((operational[key] for key in keys if key in operational), None)
+                if isinstance(value, dict): value = value.get("value", value.get("description"))
+                if value not in (None, ""): return str(value)
+                return "Not established in the Traction Scada CSA — confirm with the service owner"
     if "hostname, hostname" in low: return "See Host Groups in Scope table"
     if "site (primary" in low: return "See Host Groups in Scope table"
     if "applies / n/a" in low or "decision required" in low: return "Decision required: confirm Applies or N/A during Word review"

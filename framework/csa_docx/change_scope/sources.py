@@ -80,6 +80,35 @@ def _fact_groups(facts: Mapping[str, Any], *, source: Path,
                     item = {**item, **rating_value}
             add(key, str(item.get("name") or item.get("id") or f"{key}-{index:02d}"),
                 item.get("value", value), item, str(item.get("status") or "UNKNOWN"))
+    # Operational statements are kept as individual, source-linked facts.  A
+    # CSA may describe a service without establishing its owner or endpoint;
+    # retain that qualification instead of manufacturing a value.
+    operational = facts.get("operational_dependencies", facts.get("operational_facts", {}))
+    aliases = {"dns": "dns", "name_resolution": "dns",
+               "time": "time_synchronisation", "ntp": "time_synchronisation",
+               "time_synchronisation": "time_synchronisation", "identity": "identity",
+               "monitoring": "monitoring", "backup": "backup",
+               "remote_access": "remote_access", "remote": "remote_access",
+               "enterprise_services": "enterprise_services", "enterprise": "enterprise_services"}
+    if isinstance(operational, Mapping):
+        operational = list(operational.items())
+    else:
+        operational = [(item.get("name") or item.get("group") or item.get("id"), item)
+                       for item in (operational or ()) if isinstance(item, Mapping)]
+    for key, value in operational:
+        group = aliases.get(str(key).casefold().replace("-", "_"))
+        if not group:
+            continue
+        item = value if isinstance(value, Mapping) else {"value": value}
+        fact_value = item.get("value", value)
+        status = str(item.get("status") or ("VERIFIED" if item.get("established") is True else "UNKNOWN"))
+        add(group, group, fact_value, item, status)
+        question = item.get("question")
+        if question and status.casefold() in {"open", "unknown", "not-established", "not_established"}:
+            refs = _refs(item, default_source=source, label=f"ChangeScope {group}")
+            if not any(existing.question == str(question) for existing in open_items):
+                open_items.append(OpenItem(str(question), str(item.get("owner") or "Service owner"),
+                                           "open", refs))
     for group in host_groups:
         groups.setdefault("accepted_owned_hosts", []).append(
             SourceFact(group.group_id, group.to_dict(), group.source_refs,
@@ -91,7 +120,9 @@ def _fact_groups(facts: Mapping[str, Any], *, source: Path,
     for item in open_items:
         groups.setdefault("open_questions", []).append(
             SourceFact(item.question, item.to_dict(), item.source_refs, "OPEN"))
-    for name in ("accepted_owned_hosts", "sites_roles", "dependencies", "csa_ratings", "discovery_required", "open_questions"):
+    for name in ("accepted_owned_hosts", "sites_roles", "dependencies", "csa_ratings", "discovery_required",
+                 "dns", "time_synchronisation", "identity", "monitoring", "backup", "remote_access",
+                 "enterprise_services", "open_questions"):
         if not groups.get(name):
             groups[name] = [SourceFact(
                 "unknown", None, (_source_ref({}, default_source=source, label=f"ChangeScope {name}"),), "UNKNOWN")]
@@ -188,6 +219,13 @@ def build_context(*, project: Mapping[str, Any], environment: str, template_path
             pass
     if "document_owner" not in resolved_facts:
         resolved_facts["document_owner"] = "TBC — project input required"
+    if "operational_dependencies" not in resolved_facts:
+        operational_keys = ("dns", "name_resolution", "time", "ntp", "time_synchronisation",
+                            "identity", "monitoring", "backup", "remote_access", "remote",
+                            "enterprise_services", "enterprise")
+        direct_operational = {key: resolved_facts[key] for key in operational_keys if key in resolved_facts}
+        if direct_operational:
+            resolved_facts["operational_dependencies"] = direct_operational
     host_groups = []
     seen_hosts: set[str] = set()
     seen_groups: set[str] = set()
