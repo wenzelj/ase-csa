@@ -26,3 +26,6 @@ Archive.zip
 framework/vendor_incoming/
 .pytest_cache/
 **/.pytest_cache/
+
+# generated Evidence Browser frontend bundle
+evidence-browser/frontend/dist/

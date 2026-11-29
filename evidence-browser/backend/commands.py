@@ -87,6 +87,13 @@ OPERATIONS: dict[str, Operation] = {
          "writer": "boolean", "no_writer": "boolean", "no_apply": "boolean"},
         timeout=1800, mutation_class="workspace_write", lock="section",
     ),
+    "scope_draft": Operation(
+        "scope_draft", "Draft ChangeScope batch",
+        "Queue one bounded ChangeScope item batch for structured proposal drafting.",
+        ("scope", "draft"), "required", "section",
+        {"proposal": "identifier"}, timeout=1800,
+        mutation_class="workspace_write", lock="section",
+    ),
     "build_preview": Operation(
         "build_preview", "Preview assessment build", "Generate a throwaway candidate from validated build-lane section sources.",
         ("build", "--preview"), timeout=900,

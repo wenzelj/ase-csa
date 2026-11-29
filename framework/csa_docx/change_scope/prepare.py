@@ -6,6 +6,7 @@ from typing import Any, Mapping
 
 from .contract import (ChangeScopeContext, LifecycleState, ProjectInput, ScopeProposal,
                        ScopeItem, SourceRef)
+from .draft import build_open_items, map_catalogue_items
 from .sources import build_context
 from .template_manifest import build_template_manifest
 
@@ -55,7 +56,9 @@ def prepare_scope(*, project: Mapping[str, Any], environment: str | None,
     proposal.items = [ScopeItem(item_id=item_id, title=item_id, applicability="Decision required",
                                 reason="Applicability requires project and technical review.",
                                 source_refs=(source,), decision_required=True) for item_id in standard_ids]
-    proposal.state = LifecycleState.NEEDS_INPUTS if diagnostics else LifecycleState.READY_TO_DRAFT
+    proposal = map_catalogue_items(context, proposal)
+    build_open_items(context, proposal)
+    proposal.state = LifecycleState.NEEDS_INPUTS if diagnostics else LifecycleState.DRAFT_READY
     status = "NEEDS_INPUTS" if diagnostics else "READY"
     return proposal, {"status": status, "diagnostics": diagnostics, "manifest": manifest.to_dict(),
                       "context": context.to_dict(), "proposal": proposal.to_dict()}
