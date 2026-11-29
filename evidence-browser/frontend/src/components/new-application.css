@@ -12,6 +12,19 @@
 .new-app-tree ul { margin-bottom: 0; overflow-wrap: anywhere; }
 .new-app-actions { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }
 .new-app-selection progress { width: 100%; margin-top: 1rem; accent-color: var(--ase-operational); }
+.scope-proposal-page .new-app-selection label { display: grid; gap: .3rem; margin: .8rem 0; font-weight: 700; }
+.scope-proposal-page .new-app-selection input, .scope-proposal-page .new-app-selection textarea, .scope-proposal-page .new-app-selection select { width: 100%; box-sizing: border-box; padding: .55rem; border: 1px solid var(--ase-line); border-radius: 6px; background: #fff; color: inherit; font: inherit; font-weight: 400; }
+.scope-proposal-page .new-app-selection textarea { min-height: 4rem; resize: vertical; }
+.scope-readiness-status { margin: 0 0 .7rem; font-weight: 700; text-transform: capitalize; }
+.scope-missing-inputs { margin: .5rem 0 1rem; color: var(--red); }
+.scope-provenance { display: grid; gap: .35rem; margin: 1rem 0; }
+.scope-provenance div { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: .5rem; }
+.scope-provenance dt { font-weight: 650; }
+.scope-provenance dd { margin: 0; color: var(--ase-graphite); }
+.scope-build-confirm { display: flex !important; grid-template-columns: none !important; align-items: center; gap: .5rem; }
+.scope-build-confirm input { width: auto !important; }
+.scope-proposal-page .new-app-selection > button { padding: .65rem 1rem; border: 0; border-radius: 7px; background: var(--ase-operational); color: #fff; cursor: pointer; }
+.scope-proposal-page .new-app-selection > button:disabled { opacity: .45; cursor: default; }
 .new-app-error { color: var(--red); font-weight: 600; }
 .new-app-form-section { padding: 1rem 0; border-top: 1px solid var(--ase-line); }
 .new-app-form-section h3 { margin: 0 0 .7rem; }
@@ -42,3 +55,7 @@
 .new-app-template-create label { display: grid; gap: .3rem; }
 .new-app-template-create input, .new-app-template-create select { box-sizing: border-box; width: 100%; padding: .6rem; border: 1px solid var(--ase-line); border-radius: 6px; }
 .new-app-template-create button { justify-self: start; }
+.new-app-migration { display: grid; gap: .65rem; margin-top: .5rem; padding-top: 1rem; border-top: 1px solid var(--ase-line); }
+.new-app-migration h4, .new-app-migration p { margin: 0; }
+.new-app-migration-actions { display: flex; gap: .7rem; flex-wrap: wrap; }
+.new-app-migration-good { color: var(--ase-operational); }

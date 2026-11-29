@@ -17,21 +17,31 @@ comments: off
 # How to launch each CLI. {prompt} is replaced by the generated prompt (passed as
 # one argument, never through a shell). interactive = you stay in the session;
 # headless = runs to completion and exits (used by --headless and `csa pipeline`).
-codex_interactive: codex -m gpt-5.6-sol -c model_reasoning_effort=medium {prompt}
-codex_headless: codex exec -m gpt-5.6-sol -c model_reasoning_effort=medium --skip-git-repo-check --output-last-message {last} {prompt}
+codex_interactive: /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex --no-alt-screen -m gpt-5.6-luna -c model_reasoning_effort=medium {prompt}
+codex_browser: /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex exec -m gpt-5.6-luna -c model_reasoning_effort=medium --skip-git-repo-check --output-last-message {last} {prompt}
+codex_headless: codex exec -m gpt-5.6-luna -c model_reasoning_effort=medium --skip-git-repo-check --output-last-message {last} {prompt}
 claude_interactive: claude {prompt}
-claude_headless: claude -p {prompt}
+claude_headless: claude -p --model claude-sonnet-5 --permission-mode acceptEdits {prompt}
 # Evo: the dedicated Codex profile against the local model. Pick it per run with --cli evo.
 evo_interactive: codex --profile evo-x3-qwen {prompt}
 evo_headless: codex exec --profile evo-x3-qwen --ignore-rules --skip-git-repo-check --output-last-message {last} {prompt}
+evo_browser: codex exec --profile evo-x3-qwen --ignore-rules --skip-git-repo-check --output-last-message {last} {prompt}
+evo_answer_headless: codex exec --ignore-user-config -c 'model="qwen3.8:latest"' -c model_context_window=131072 -c model_reasoning_effort="none" -c model_provider="remote_ollama" -c model_catalog_json="/Users/wenzel/.codex/model-catalogs/qwen3.8-evo.json" -c 'model_providers.remote_ollama.name="EVO-X3 Ollama answer-only"' -c 'model_providers.remote_ollama.base_url="http://192.168.0.110:11434/v1"' -c 'model_providers.remote_ollama.wire_api="responses"' --ephemeral --sandbox read-only --ignore-rules --skip-git-repo-check --output-last-message {last} {prompt}
+# Explicit small-model answer profile. It is opt-in (`csa answer ... --cli llama3b`);
+# the normal/default answer CLI is unchanged.
+llama3b_interactive: codex -c 'model_provider="ollama-local"' -c 'model="llama3.2:3b"' -c 'model_providers.ollama-local.name="Ollama"' -c 'model_providers.ollama-local.base_url="http://localhost:11434/v1"' {prompt}
+llama3b_headless: codex exec -c 'model_provider="ollama-local"' -c 'model="llama3.2:3b"' -c 'model_providers.ollama-local.name="Ollama"' -c 'model_providers.ollama-local.base_url="http://localhost:11434/v1"' --skip-git-repo-check --output-last-message {last} {prompt}
 # Qwen3 8B: Codex against the local Ollama model qwen3:8b (pick it per run with --cli qwen8b). The -c settings are the
 # Codex profile, kept here so it needs no change to ~/.codex/config.toml (codex-profile-qwen3-8b.toml has the same as
 # a named profile).
 qwen8b_interactive: codex -c 'model_provider="ollama-local"' -c 'model="qwen3:8b"' -c 'model_providers.ollama-local.name="Ollama"' -c 'model_providers.ollama-local.base_url="http://localhost:11434/v1"' {prompt}
 qwen8b_headless: codex exec -c 'model_provider="ollama-local"' -c 'model="qwen3:8b"' -c 'model_providers.ollama-local.name="Ollama"' -c 'model_providers.ollama-local.base_url="http://localhost:11434/v1"' --skip-git-repo-check --output-last-message {last} {prompt}
-# Eagle: Codex against the 64k-context Qwen3.5 9B variant on the Windows Ollama host.
-eagle_interactive: codex -c 'model_provider="eagle_ollama"' -c 'model="eagle-codex:64k"' -c 'model_reasoning_effort="none"' -c 'model_context_window=65536' -c 'model_auto_compact_token_limit=60000' -c 'model_catalog_json="/Users/wenzel/.codex/model-catalogs/qwen3.5-eagle.json"' -c 'model_providers.eagle_ollama.name="Eagle Ollama"' -c 'model_providers.eagle_ollama.base_url="http://192.168.0.120:11434/v1"' -c 'model_providers.eagle_ollama.wire_api="responses"' {prompt}
-eagle_headless: codex exec -c 'model_provider="eagle_ollama"' -c 'model="eagle-codex:64k"' -c 'model_reasoning_effort="none"' -c 'model_context_window=65536' -c 'model_auto_compact_token_limit=60000' -c 'model_catalog_json="/Users/wenzel/.codex/model-catalogs/qwen3.5-eagle.json"' -c 'model_providers.eagle_ollama.name="Eagle Ollama"' -c 'model_providers.eagle_ollama.base_url="http://192.168.0.120:11434/v1"' -c 'model_providers.eagle_ollama.wire_api="responses"' --skip-git-repo-check --output-last-message {last} {prompt}
+# Smart Router: opt-in Codex profile through the local launchd-managed router.
+smart_router_interactive: codex --profile smart-router -c 'model="csa"' {prompt}
+smart_router_headless: codex exec --profile smart-router -c 'model="csa"' --ephemeral --sandbox read-only --skip-git-repo-check --output-last-message {last} {prompt}
+# Eagle: Codex against Qwen3.8 27B on the Windows Ollama host.
+eagle_interactive: codex -c 'model_provider="eagle_ollama"' -c 'model="qwen3.8:27b"' -c 'model_reasoning_effort="none"' -c 'model_context_window=131072' -c 'model_auto_compact_token_limit=124000' -c 'model_catalog_json="/Users/wenzel/.codex/model-catalogs/qwen3.8-eagle.json"' -c 'model_providers.eagle_ollama.name="Eagle Ollama"' -c 'model_providers.eagle_ollama.base_url="http://192.168.0.120:11434/v1"' -c 'model_providers.eagle_ollama.wire_api="responses"' {prompt}
+eagle_headless: codex exec -c 'model_provider="eagle_ollama"' -c 'model="qwen3.8:27b"' -c 'model_reasoning_effort="none"' -c 'model_context_window=131072' -c 'model_auto_compact_token_limit=124000' -c 'model_catalog_json="/Users/wenzel/.codex/model-catalogs/qwen3.8-eagle.json"' -c 'model_providers.eagle_ollama.name="Eagle Ollama"' -c 'model_providers.eagle_ollama.base_url="http://192.168.0.120:11434/v1"' -c 'model_providers.eagle_ollama.wire_api="responses"' --skip-git-repo-check --output-last-message {last} {prompt}
 # Ollama: a local model (pick it per run with --cli ollama). --hidethinking keeps a thinking model's reasoning out of the reply.
 ollama_interactive: ollama run qwen3.5:9b {prompt}
 ollama_headless: ollama run --hidethinking qwen3.5:9b {prompt}
@@ -63,12 +73,18 @@ local_slots: evo-x3-qwen
 # Slots csa fleet refuses (local-qwen is always refused: it does not deliver).
 disabled_slots: local-qwen
 codex_fleet: codex exec --profile {profile} --skip-git-repo-check --output-last-message {last} {prompt}
-claude_fleet: claude -p {prompt}
+claude_fleet: claude -p --permission-mode acceptEdits {prompt}
 hermes_fleet: hermes chat -q {prompt}
 
 # csa answer: fix rounds after the first answer. Each rewrites only the blocks that fail; the framework merges them.
 answer_fix_rounds: 2
 answer_budget_s: 1200
+# Bounded answer settings for the opt-in 3B profile. These do not change the
+# validator or the normal/default provider.
+small_model_answer_profile: llama3b
+small_model_answer_context_bytes: 12000
+small_model_answer_output_tokens: 1800
+small_model_answer_fix_rounds: 2
 # Each answer/draft model pass reports a heartbeat and is stopped before a dead session can consume hours. A sheet
 # written before a timeout is still validated and can continue through the repair loop.
 answer_heartbeat_minutes: 10
@@ -81,6 +97,9 @@ answer_idle_minutes: 25
 # log (Codex), so reading a large card does not use the limit up. A session that stays busy but has written no sheet or patch
 # for this many minutes is stopped all the same. 0 turns this cap off.
 answer_no_work_minutes: 60
+# Evidence Browser fallback: close an interactive Codex child after its answer/patch
+# has been quiet this long when the turn-end notification was not delivered.
+answer_browser_close_quiet_seconds: 5
 # If a focused repair returns the same blocking signature, use this already-configured CLI for subsequent repairs.
 answer_repair_cli: evo
 answer_resolve_leads: false

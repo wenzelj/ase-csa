@@ -10,6 +10,7 @@ EXPECTED_TABLES = {
     "intake_record", "intake_file", "lead", "gap_check", "review_event",
     "graph_node", "graph_edge", "alias", "entity",
     "indexed_file", "indexed_chunk", "fts",
+    "evidence_classification",
 }
 
 

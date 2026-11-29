@@ -1,0 +1,36 @@
+{
+  "title": "TractionSCADA NetSeg Migration - Pre-Production (UAT) environment to AZNOPS, Phase 1",
+  "description": [
+    ["High-level objective",
+     "Migrate the Traction Power SCADA Pre-Production (UAT) environment from the INTERNAL domain to AZNOPS (see Primary CI for the hosts in scope). This is Phase 1 of the TractionSCADA NetSeg programme (Pre-Production only; Production and the separate Training environment are out of scope) and makes permanent the migration that was run and validated on 11 August 2026, then deliberately rolled back on 14 August 2026 once testing was complete."],
+    ["Implementation plan",
+     "Follow the attached runbook (Change_Prod_TractionScada_NetSeg_migration_Runbook_v3.xlsx): the Traction SCADA tab for the migration sequence and timings, the Pre Domain Migration and Generic Domain Migration tabs for the domain-join steps, the ROKUATCCP101, ROKUATSCA101, MKYUATSCA101 and MKYUATCCP101 tabs (and their APP Changes tabs) for the per-host and application steps, and the Rollbackv2 tab for recovery."],
+    ["1. Business reasons",
+     "Part of the Traction Power SCADA network segmentation (NetSeg) programme, removing the Pre-Production environment's dependency on INTERNAL AD and IT-managed infrastructure ahead of a future Production migration. The first attempt, run live on 11 August 2026, surfaced some issues during validation; these have since been addressed in the runbook. This change carries out the same migration as a permanent move. This is not an emergency change."],
+    ["2. Systems and business operations impacted; communication and approval",
+     "Systems: the TractionSCADA Pre-Production (UAT) GeoSCADA and ICCP servers (see Primary CI), together with the supporting AZNOPS AD, DNS, Group Policy, application configuration and MFT objects set out in the runbook. Business operations: GeoSCADA must remain available to operators and ViewX clients throughout, with telemetry, alarming and database synchronisation maintained at every step; hosts are migrated one at a time, each failing over to its partner before being taken down, so service continues throughout. No impact is expected to the Production or Training environments, which this change does not touch. Communication and approval: TractionSCADA System Owner / OT Engineering Lead (TBC) for the Future State Design, migration scope and runbook sign-off; Identity Services (Stephen Carter) for AD/GPO; Network Asset Management (Mark Aldridge) for firewall and MFT; the ICCP/Powerlink SME (Ben Hamilton) for ICCP continuity; and SCADA Operators (NOC), OT Engineering and ICT Cyber/SOC for change and maintenance-window notification."],
+    ["3. Impact to Aurizon if the change fails or is deferred",
+     "If it fails: the affected Pre-Production GeoSCADA or ICCP node is unavailable until rolled back. Each host fails over to its partner before being taken down, so a single-host failure is not expected to stop GeoSCADA or ICCP operation; the first attempt showed that a redundancy-transition fault can still need manual recovery, and the runbook has been updated accordingly. Because this is the Pre-Production/UAT environment, a failure does not affect live Production operation. If deferred: this phase of the TractionSCADA NetSeg programme remains incomplete and the lessons it is meant to confirm before a Production migration are not carried forward."]
+  ],
+  "change type": "Normal - Minor",
+  "requestor": "TBC (TractionSCADA project team)",
+  "change owner": "TBC (TractionSCADA System Owner / OT Engineering Lead)",
+  "primary ci": "ROKUATSCA101 (listed as ROKPRDSCA101 in the runbook's in-scope table - confirm before raising), ROKUATCCP101, MKYUATSCA101, MKYUATCCP101, IUTUATSCA101 (reconfigured only; not domain-migrated)",
+  "additional cis": [
+    "AZNOPS Active Directory OUs, service account and security/application groups for Traction Power SCADA",
+    "Group Policy for the TractionSCADA UAT servers",
+    "ClearSCADA/GeoSCADA AZNOPS security role",
+    "GeoSCADA application configuration (external authentication, outgoing mail relay, backup identity and scheduled task)",
+    "Firewall rules to the AZNOPS domain controllers, certificate authority and MFT path",
+    "MFT job configuration for Mackay and Rockhampton",
+    "Temporary HOSTS file entries used during dual-domain testing"
+  ],
+  "proposed start date/time": "TBC - not yet scheduled. The only dated window on record (11 August 2026) was the prior validation exercise, which was rolled back.",
+  "proposed end date/time": "TBC - to be set once a maintenance window is confirmed with the TractionSCADA System Owner / OT Engineering Lead.",
+  "outage start date/time": "TBC - to be confirmed with the runbook owner; the runbook's own effort estimates are inconsistent, so do not schedule from a single figure taken from it.",
+  "outage end date/time": "TBC - see Outage Start Date/Time.",
+  "risk": "Impact: Low. Likelihood: Low-Medium. This is the Pre-Production (UAT) environment, not live Production, so impact is contained to testing and validation activity; Production and the separate Training environment are explicitly out of scope. The approach was already run live on 11 August 2026 and intentionally rolled back on 14 August 2026 by design; that run surfaced some real defects, which have since been addressed in the runbook (a failing redundancy-transition step has been removed, a missing certificate-authority firewall rule has been added, and an under-permissioned application security role has been corrected). The main residual risk areas are ICCP health and the outstanding firewall rule for file transfer, both of which should be positively reconfirmed against the Prerequisite Register before this runs again rather than assumed complete. Mitigations: most of the runbook's prerequisites are already complete from the first validation run (AD/GPO, connectivity, the rollback plan and the validation test plan among them - see the Prerequisite Register for current status); hosts are migrated one at a time with a failover to partner before each is taken down; and the approved rollback plan and the Rollbackv2 tab are the recovery path, with the lesson from the first exercise (capture the rollback snapshot before any remediation, not after) carried into this run.",
+  "attachments": [
+    "Change_Prod_TractionScada_NetSeg_migration_Runbook_v3.xlsx"
+  ]
+}

@@ -108,10 +108,12 @@
         }
       },
       "search": [
+        "service inventory",
         "CcmExec",
         "HealthService"
       ],
       "look_for": [
+        "service inventory",
         "patching",
         "monitoring",
         "telemetry",

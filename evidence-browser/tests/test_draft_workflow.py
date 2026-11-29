@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,25 @@ def test_new_populated_inventory_appears_without_manifest_and_empty_heading_is_h
         ('4.5', 'NEW_INVENTORY', 'not-answered')]
 
 
+def test_snapshot_offers_import_only_for_an_answered_document_with_no_framework_answers(tmp_path, monkeypatch):
+    document = tmp_path / "answered.txt"
+    document.write_text("4.5 New Inventory\nExisting answer text.\n", encoding="utf-8")
+
+    class Result:
+        parsed = {"nodes": [{"number": "4.5", "key": "NEW_INVENTORY", "kind": "register", "title": "New Inventory"}]}
+        stderr = ""
+
+    monkeypatch.setattr(commands, "execute", lambda *a, **k: Result())
+    snap = draft_workflow.snapshot(AGENTS, {"key": "test", "work_dir": str(tmp_path / "work"), "working_docx": str(document)})
+    assert snap["import_available"] is True
+
+    cards = tmp_path / "work" / "cards"
+    cards.mkdir(parents=True)
+    (cards / "NEW_INVENTORY.manifest.json").write_text("{}")
+    snap = draft_workflow.snapshot(AGENTS, {"key": "test", "work_dir": str(tmp_path / "work"), "working_docx": str(document)})
+    assert snap["import_available"] is False
+
+
 def test_answer_runs_as_one_interactive_job_with_the_chosen_model():
     op, argv = commands.build_argv(AGENTS, "tetra-reveloc", "answer", CommandRequest(target="3.4", options={"cli": "evo", "fresh": True}))
     assert argv[3:] == ["answer", "3.4", "--cli", "evo", "--fresh"]
@@ -40,8 +60,18 @@ def test_eagle_is_routed_to_the_configured_interactive_cli():
     command = next(line.split(": ", 1)[1] for line in config.splitlines() if line.startswith("eagle_interactive: "))
     parts = shlex.split(command)
     assert parts[0] == "codex" and "exec" not in parts
-    assert 'model="eagle-codex:64k"' in parts
+    assert 'model="qwen3.8:27b"' in parts
     assert 'model_providers.eagle_ollama.base_url="http://192.168.0.120:11434/v1"' in parts
+
+
+def test_smart_router_is_routed_to_the_configured_interactive_cli():
+    op, argv = commands.build_argv(AGENTS, "traction-scada", "answer", CommandRequest(target="3.1", options={"cli": "smart_router"}))
+    assert op.lock == "docx"
+    assert argv[3:] == ["answer", "3.1", "--cli", "smart_router"]
+    config = (AGENTS / "cli.yaml").read_text()
+    command = next(line.split(": ", 1)[1] for line in config.splitlines() if line.startswith("smart_router_interactive: "))
+    assert "--profile smart-router" in command
+    assert "model=\"csa\"" in command
 
 
 def test_refresh_runs_as_a_visible_one_shot_job():
@@ -80,6 +110,26 @@ def test_snapshot_marks_answered_stale_and_open(tmp_path, monkeypatch):
     assert snap["open_questions"]["total"] == 2 and snap["stage"] == "draft"
 
 
+def test_snapshot_uses_answer_sheet_time_after_answer_again(tmp_path, monkeypatch):
+    work = tmp_path / "csa-work"
+    cards = work / "cards"
+    cards.mkdir(parents=True)
+    manifest = cards / "TIME.manifest.json"
+    manifest.write_text("{}")
+    answer = cards / "TIME.answer.md"
+    answer.write_text("## B1\nUnknown: a\n")
+    answer_time = answer.stat().st_mtime
+
+    class Result:
+        parsed = {"nodes": [{"number": "3.4", "key": "TIME", "kind": "requirement-block", "title": "Time"}]}
+        stderr = ""
+
+    monkeypatch.setattr(commands, "execute", lambda *a, **k: Result())
+    row = draft_workflow.snapshot(AGENTS, {"key": "p", "work_dir": str(work)})["sections"][0]
+    assert row["answered_at"] is not None
+    assert row["answered_at"].startswith(datetime.fromtimestamp(answer_time, timezone.utc).isoformat()[:19])
+
+
 def test_snapshot_carries_the_rating_history_and_the_blocks_that_got_worse(tmp_path, monkeypatch):
     from csa_docx import rating_pass
     work = tmp_path / "csa-work"
@@ -97,3 +147,21 @@ def test_snapshot_carries_the_rating_history_and_the_blocks_that_got_worse(tmp_p
     rows = {r["key"]: r for r in draft_workflow.snapshot(AGENTS, {"key": "p", "work_dir": str(work)})["sections"]}
     assert rows["TIME"]["rating"]["worse"] == ["B1"] and rows["TIME"]["rating"]["latest"] == 7.0
     assert rows["NONE"]["rating"] is None
+
+
+def test_snapshot_reads_migrated_result_rating_when_json_history_is_missing(tmp_path, monkeypatch):
+    from backend import draft_workflow
+    work = tmp_path / "csa-work-v2"
+    cards = work / "cards"
+    cards.mkdir(parents=True)
+    (cards / "TIME.manifest.json").write_text("{}")
+    (cards / "TIME.RESULT.md").write_text(
+        "## Answer rating\n\nAverage 6.6 (B1 6.3, B2 6.5).\n", encoding="utf-8")
+
+    class Result:
+        parsed = {"nodes": [{"key": "TIME", "number": "3.4", "title": "Time", "kind": "subsection"}]}
+        stderr = ""
+
+    monkeypatch.setattr(draft_workflow.commands, "execute", lambda *a, **k: Result())
+    snap = draft_workflow.snapshot(AGENTS, {"key": "tetra-reveloc", "work_dir": str(work)})
+    assert snap["sections"][0]["rating"]["latest"] == 6.6

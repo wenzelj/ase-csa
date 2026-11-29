@@ -181,3 +181,40 @@ CREATE TABLE IF NOT EXISTS application_scope (
 CREATE INDEX IF NOT EXISTS application_scope_app ON application_scope(application_key);
 CREATE INDEX IF NOT EXISTS application_scope_membership ON application_scope(membership);
 
+
+-- ------------------------------------- application ownership (S617)
+-- The explicit, reviewable record that an application owns a host. `csa v2 scope-rebuild`
+-- reads ownership from here, never from a V1 host register, a host name or a folder name.
+CREATE TABLE IF NOT EXISTS application_ownership (
+    application_key TEXT NOT NULL,
+    host_name TEXT NOT NULL REFERENCES host(name),
+    source_ref TEXT NOT NULL,
+    evidence_ids TEXT,
+    review_state TEXT DEFAULT 'proposed' CHECK (review_state IN ('proposed', 'accepted', 'rejected')),
+    recorded_by TEXT,
+    recorded_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (application_key, host_name)
+);
+CREATE INDEX IF NOT EXISTS application_ownership_app ON application_ownership(application_key);
+
+-- ------------------------------------------------ canonical evidence classification (S671)
+-- Deterministic, source-derived routing metadata.  This is deliberately separate
+-- from evidence.claim: cards consume this layer, while the original evidence row
+-- remains the customer-facing fact and its source/provenance remains authoritative.
+CREATE TABLE IF NOT EXISTS evidence_classification (
+    evidence_id TEXT PRIMARY KEY REFERENCES evidence(id),
+    application_key TEXT NOT NULL,
+    environment TEXT NOT NULL CHECK (environment IN ('production', 'uat', 'development', 'test', 'shared', 'unknown')),
+    topic TEXT NOT NULL,
+    evidence_type TEXT NOT NULL,
+    host_scope TEXT NOT NULL DEFAULT '[]',
+    requirement_ids TEXT NOT NULL DEFAULT '[]',
+    basis TEXT NOT NULL,
+    confidence TEXT NOT NULL CHECK (confidence IN ('deterministic', 'inferred', 'ambiguous', 'conflicting')),
+    classifier_version TEXT NOT NULL,
+    classified_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS evidence_classification_app_topic
+    ON evidence_classification(application_key, topic, environment);
+CREATE INDEX IF NOT EXISTS evidence_classification_evidence
+    ON evidence_classification(evidence_id);

@@ -24,7 +24,12 @@
       },
       "search": [
         "ProxyServer",
-        "WinHTTP"
+        "WinHTTP",
+        "Direct access"
+      ],
+      "look_for": [
+        "Direct access",
+        "no proxy server"
       ]
     },
     {

@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assets, intake_errors, apply_workflow, audit_workflow, author_workflow, intake_workflow, build_workflow, cleanup_workflow, commands, documents, draft_workflow, prompts_workflow, explorer, csa_figures, network, global_graph, pipeline, project_setup, project_upload, proposals, review_workflow, sections, validation, word_review, working_document
+from . import assets, intake_errors, apply_workflow, audit_workflow, author_workflow, intake_workflow, build_workflow, cleanup_workflow, commands, documents, draft_workflow, improve_workflow, import_answers_workflow, prompts_workflow, explorer, csa_figures, network, global_graph, pipeline, project_setup, project_upload, proposals, review_workflow, sections, validation, word_review, working_document, migration, scope_workflow
 from .jobs import JobManager
 from .terminal_sessions import check_write_origin
 from .models import CommandRequest, IntakeErrorsResponse, JobCreateRequest
@@ -62,13 +62,32 @@ OFFICE_EXTENSIONS = {".doc", ".docx", ".ppt", ".pptx"}
 FAMILY_RULES = (
     ("Host", ("host", "systeminfo", "computer")),
     ("Time", ("time", "ntp", "w32tm")),
-    ("Network", ("network", "route", "listener", "port", "firewall", "flow")),
+    # Listener/process and Windows-service captures are service evidence even
+    # when they also contain port data. Keep these specific markers ahead of
+    # the broader Network rule so Source coverage does not hide service
+    # coverage under Network.
+    ("Services", ("listeners_by_process", "tasklist_services", "services_inventory",
+                   "services_detail", "clearscada_services", "_services.txt",
+                   "service")),
+    ("Network", ("network", "route", "listener", "port", "firewall", "flow",
+                  "process_connection_mapping")),
     ("DNS", ("dns", "resolver")),
     ("Software", ("software", "application", "installed")),
-    ("Services", ("service", "process")),
-    ("Identity", ("account", "admin", "group", "user", "identity")),
-    ("Policy", ("policy", "gpo", "gpresult")),
+    ("Policy", ("policy", "policies", "group_policy", "group policies", "gpo", "gpresult")),
+    ("Identity", ("account", "admin", "group", "user", "identity", "auth")),
     ("Storage", ("disk", "volume", "storage", "share")),
+)
+
+# V2 captures also contain application logs whose filenames are generic (for
+# example IIS ``u_ex*.log`` or ClearSCADA ``DB_*.log``).  Source coverage is a
+# collection map, so use a small content-aware supplement for files that would
+# otherwise be reported as ``Other``.  This does not create evidence claims; it
+# only makes already-indexed source families visible to the assessor.
+CONTENT_FAMILY_RULES = (
+    ("Software", ("/webservices/opc", "/webservices/scx", "viewxscript", "viewxctrl",
+                  "scxcomlink", "scxstandbysink", "clearscada", "dnp3analog", "licence server",
+                  "license server")),
+    ("Identity", ("group information", "domain             partofdomain", "builtin\\administrators")),
 )
 
 AREA_LABELS = {
@@ -350,12 +369,38 @@ def scope_clause(all_captures: bool, include_archive: bool, alias: str = "f") ->
     return " AND ".join(clauses) or "1=1", []
 
 
-def family(value: str) -> str:
+def family(value: str, text: str = "") -> str:
     lower = value.lower()
     for name, terms in FAMILY_RULES:
         if any(term in lower for term in terms):
             return name
+    content = (text or "").lower()
+    for name, terms in CONTENT_FAMILY_RULES:
+        if any(term in content for term in terms):
+            return name
     return "Other"
+
+
+def coverage_host(rel_path: str, known_hosts: set[str] | None = None) -> str:
+    """Resolve a source-coverage host from a capture folder or host-named file.
+
+    V2 has both timestamped capture folders and project-level workbooks such as
+    ``Group Policies - HOST.xlsx``. The latter must be attributed to the named
+    host instead of being silently counted under Documents.
+    """
+    match = re.search(r"(?:^|/)\w+_discovery_([^/]+_\d{8}T\d{6}Z)(?:/|$)", rel_path)
+    if match:
+        return match.group(1).rsplit("_", 1)[0]
+    lower = rel_path.lower()
+    for host in sorted(known_hosts or (), key=lambda item: (-len(item), item.lower())):
+        if host.lower() in lower:
+            return host
+    return "Documents"
+
+
+def _host_from_marker(text: str) -> str:
+    match = re.search(r"(?:^|\n)\s*Host\s*:\s*([A-Za-z0-9._-]+)", text or "", re.I)
+    return match.group(1) if match else ""
 
 
 def source_roots(project: dict[str, str]) -> list[Path]:
@@ -720,6 +765,31 @@ def select_legacy_document(system_key: str, payload: dict[str, Any]) -> dict[str
     return working_document.select_legacy(system_project(system_key), agents_dir(), str(payload.get("relative_path") or ""))
 
 
+@app.get("/api/systems/{system_key}/migration")
+def migration_status(system_key: str) -> dict[str, Any]:
+    return migration.status(system_project(system_key))
+
+
+@app.post("/api/systems/{system_key}/migration/prepare", status_code=202)
+def migration_prepare(system_key: str) -> dict[str, Any]:
+    return {"job": job_manager.submit(system_project(system_key), "migration_prepare", CommandRequest()).model_dump()}
+
+
+@app.post("/api/systems/{system_key}/migration/do", status_code=202)
+def migration_do(system_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    project = system_project(system_key)
+    prepare_job_id = str(payload.get("prepare_job_id") or "")
+    if not prepare_job_id:
+        raise HTTPException(409, "Prepare the old assessment migration successfully first.")
+    prepare_job = job_manager.get(project, prepare_job_id)
+    if prepare_job.operation != "migration_prepare" or prepare_job.state != "succeeded":
+        raise HTTPException(409, "The prepare migration has not completed successfully.")
+    ready, reason = migration.can_do(project)
+    if not ready:
+        raise HTTPException(409, reason)
+    return {"job": job_manager.submit(project, "migration_do", CommandRequest()).model_dump()}
+
+
 @app.post("/api/systems/{system_key}/working-document/from-template")
 def create_working_document_from_template(system_key: str, payload: dict[str, Any]) -> dict[str, Any]:
     return working_document.create_from_template(system_project(system_key), agents_dir(), payload)
@@ -766,6 +836,95 @@ def get_prompt_preview(system_key: str, key: str, block: str = "") -> dict[str, 
 @app.get("/api/systems/{system_key}/draft")
 def get_draft(system_key: str) -> dict[str, Any]:
     return draft_workflow.snapshot(agents_dir(), system_project(system_key))
+
+
+@app.get("/api/systems/{system_key}/improve")
+def get_improve(system_key: str) -> dict[str, Any]:
+    return improve_workflow.snapshot(agents_dir(), system_project(system_key))
+
+
+@app.get("/api/systems/{system_key}/scope")
+def get_scope(system_key: str, environment: str | None = None) -> dict[str, Any]:
+    if environment is not None and environment not in {"UAT", "PRD"}:
+        raise HTTPException(422, "environment must be UAT or PRD")
+    return scope_workflow.snapshot(system_project(system_key), environment)
+
+
+@app.post("/api/systems/{system_key}/scope/prepare")
+def prepare_scope(system_key: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    return scope_workflow.prepare(system_project(system_key), payload or {})
+
+
+@app.get("/api/systems/{system_key}/scope/{proposal_id}")
+def get_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.validate(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope proposal not found")
+    return result
+
+
+@app.post("/api/systems/{system_key}/scope/{proposal_id}/validate")
+def validate_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.validate(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope proposal not found")
+    return result
+
+
+@app.post("/api/systems/{system_key}/scope/{proposal_id}/build")
+def build_scope_proposal(system_key: str, proposal_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    result = scope_workflow.build(system_project(system_key), proposal_id, payload or {})
+    if result.get("status") in {"BLOCKED", "NOT_FOUND"}:
+        raise HTTPException(409 if result.get("status") == "BLOCKED" else 404, result.get("message", "proposal not found"))
+    return result
+
+
+@app.post("/api/systems/{system_key}/scope/{proposal_id}/discard")
+def discard_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.discard(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope proposal not found")
+    return result
+
+
+@app.get("/api/systems/{system_key}/scope/{proposal_id}/preview")
+def preview_scope_proposal(system_key: str, proposal_id: str) -> dict[str, Any]:
+    result = scope_workflow.preview(system_project(system_key), proposal_id)
+    if result.get("status") == "NOT_FOUND": raise HTTPException(404, "ChangeScope preview not found")
+    return result
+
+
+@app.get("/api/systems/{system_key}/sections/{section}/improve")
+def get_section_improve(system_key: str, section: str) -> dict[str, Any]:
+    result = improve_workflow.section(agents_dir(), system_project(system_key), section)
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(404, result.get("message", "section not found"))
+    return result
+
+
+@app.post("/api/systems/{system_key}/sections/{section}/improve/check")
+def check_section_improve(system_key: str, section: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    return improve_workflow.check_proposal(system_project(system_key), section, payload or None)
+
+
+@app.post("/api/systems/{system_key}/sections/{section}/improve/apply")
+def apply_section_improve(system_key: str, section: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    if (payload or {}).get("confirmed") is not True:
+        raise HTTPException(400, "Applying an Improve proposal requires explicit confirmation.")
+    try:
+        cli = (payload or {}).get("cli")
+        if cli is not None and (not isinstance(cli, str) or not cli.isidentifier()):
+            raise HTTPException(400, "Invalid rating model selection.")
+        result = improve_workflow.apply_proposal(system_project(system_key), section, cli)
+    except (ValueError, OSError, KeyError) as exc:
+        # Proposal validation and document conflicts are expected workflow
+        # outcomes; return a useful client error instead of an opaque 500.
+        raise HTTPException(409, str(exc)) from exc
+    if result.get("status") == "BLOCKED":
+        raise HTTPException(409, result.get("errors", ["Improve proposal is blocked"])[0])
+    return result
+
+
+@app.post("/api/systems/{system_key}/sections/{section}/improve/discard")
+def discard_section_improve(system_key: str, section: str) -> dict[str, Any]:
+    return improve_workflow.discard_proposal(system_project(system_key), section)
 
 
 @app.get("/api/systems/{system_key}/intake")
@@ -851,6 +1010,37 @@ def create_job(system_key: str, request: JobCreateRequest) -> dict[str, Any]:
     project = system_project(system_key)
     command = CommandRequest(target=request.target, options=request.options)
     return job_manager.submit(project, request.operation, command).model_dump()
+
+
+@app.get("/api/systems/{system_key}/import-answers")
+def preview_import_answers(system_key: str, section: str | None = None,
+                            on_source_change: str = "block") -> dict[str, Any]:
+    project = system_project(system_key)
+    return import_answers_workflow.preview(agents_dir(), project, section,
+                                           on_source_change=on_source_change)
+
+
+@app.post("/api/systems/{system_key}/import-answers/preview")
+def post_preview_import_answers(system_key: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = payload or {}
+    return import_answers_workflow.preview(
+        agents_dir(), system_project(system_key), payload.get("section"),
+        on_source_change=payload.get("on_source_change", "block"))
+
+
+@app.post("/api/systems/{system_key}/import-answers", status_code=202)
+def submit_import_answers(system_key: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = payload or {}
+    return import_answers_workflow.submit(
+        agents_dir(), job_manager, system_project(system_key), payload.get("section"),
+        resume=payload.get("resume", True), on_source_change=payload.get("on_source_change", "block"),
+        force_source_change=payload.get("force_source_change", False))
+
+
+@app.get("/api/systems/{system_key}/import-answers/jobs/{job_id}")
+def get_import_answers_job(system_key: str, job_id: str) -> dict[str, Any]:
+    project = system_project(system_key)
+    return import_answers_workflow.outcome(project, job_manager.get(project, job_id).model_dump())
 
 
 @app.get("/api/systems/{system_key}/jobs")
@@ -1143,19 +1333,52 @@ def get_summary(system_key: str) -> dict[str, Any]:
     if work_dir(project).name == "csa-work-v2":
         db = work_dir(project) / "csa.sqlite"
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as con:
-            files = con.execute("SELECT rel_path FROM indexed_file").fetchall()
+            files = con.execute(
+                """SELECT f.rel_path,
+                    MAX(CASE WHEN lower(c.text) LIKE '%/webservices/opc%'
+                                  OR lower(c.text) LIKE '%/webservices/scx%'
+                                  OR lower(c.text) LIKE '%viewxscript%'
+                                  OR lower(c.text) LIKE '%viewxctrl%'
+                                  OR lower(c.text) LIKE '%scxcomlink%'
+                                  OR lower(c.text) LIKE '%scxstandbysink%'
+                                  OR lower(c.text) LIKE '%clearscada%'
+                                  OR lower(c.text) LIKE '%dnp3analog%'
+                                  OR lower(c.text) LIKE '%licence server%'
+                                  OR lower(c.text) LIKE '%license server%'
+                             THEN 1 ELSE 0 END) AS software_marker,
+                    MAX(CASE WHEN lower(c.text) LIKE '%group information%'
+                                  OR lower(c.text) LIKE '%partofdomain%'
+                                  OR lower(c.text) LIKE '%builtin\\administrators%'
+                             THEN 1 ELSE 0 END) AS identity_marker
+                    , MAX(CASE WHEN lower(c.text) LIKE '%host:%' THEN c.text ELSE '' END) AS host_marker
+                    FROM indexed_file f
+                    LEFT JOIN indexed_chunk c ON c.rel_path = f.rel_path
+                    GROUP BY f.rel_path"""
+            ).fetchall()
             built = con.execute("SELECT max(indexed_at) FROM indexed_file").fetchone()[0]
             evidence_count = con.execute("SELECT count(*) FROM evidence").fetchone()[0]
+            known_hosts = {row[0] for row in con.execute(
+                "SELECT DISTINCT host_name FROM application_scope "
+                "WHERE application_key=? AND active=1 AND review_state='accepted'", (project["key"],)
+            ).fetchall()}
         coverage: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         captures: set[str] = set()
         capture_hosts: set[str] = set()
-        for (rel_path,) in files:
+        folder_hosts = {}
+        for rel_path, software_marker, identity_marker, host_marker in files:
+            host = _host_from_marker(host_marker)
+            if host:
+                folder_hosts[rel_path.rsplit("/", 1)[0]] = host
+        for rel_path, software_marker, identity_marker, host_marker in files:
             match = re.search(r"(?:^|/)\w+_discovery_([^/]+_\d{8}T\d{6}Z)(?:/|$)", rel_path)
-            host = match.group(1).rsplit("_", 1)[0] if match else "Documents"
+            host = coverage_host(rel_path, known_hosts)
+            if host == "Documents":
+                host = folder_hosts.get(rel_path.rsplit("/", 1)[0], host)
             if match:
                 captures.add(match.group(1))
                 capture_hosts.add(host)
-            coverage[host][family(rel_path)] += 1
+            marker_text = " ".join(("viewxscript" if software_marker else "", "group information" if identity_marker else "")).strip()
+            coverage[host][family(rel_path, marker_text)] += 1
         return {"system": system_key, "label": project.get("label", ""), "project_key": project["key"],
                 "built_at_utc": built, "index_complete": bool(files), "captures": len(captures),
                 "current_captures": len(capture_hosts), "files_by_status": {"indexed": len(files)},
@@ -1191,8 +1414,29 @@ def get_summary(system_key: str) -> dict[str, Any]:
 def host_network(system_key: str, view: str = Query("application"), application_key: str | None = Query(None)) -> dict[str, Any]:
     """The selected application's bounded network, or the complete global graph."""
     project = system_project(system_key)
-    return network.build(work_dir(project), agents_dir(), view=view,
-                         application_key=application_key or project.get("key"))
+    try:
+        return network.scoped_network({**project, "work_dir": str(work_dir(project))}, agents_dir(), view=view,
+                                      application_key=application_key)
+    except ValueError as exc:                        # unknown view, unknown or ambiguous application key
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/systems/{system_key}/network/parity")
+def host_network_parity(system_key: str, view: str = Query("application"), application_key: str | None = Query(None)) -> dict[str, Any]:
+    """Read-only diagnostic: do Host network, System Explorer and the CSA figures show the same scoped
+    endpoints and links for this view? Differences are listed, never silently accepted."""
+    project = system_project(system_key)
+    scoped = {**project, "work_dir": str(work_dir(project))}
+    try:
+        net = network.scoped_network(scoped, agents_dir(), view=view, application_key=application_key)
+        explored = explorer.build(scoped, agents_dir(), None, view=view, application_key=application_key)
+        figures = csa_figures.scoped_network(scoped, agents_dir(), view, application_key)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    report = network.parity({"host_network": network.identity(net),
+                             "system_explorer": network.identity(explored, "hosts"),
+                             "csa_figures": network.identity(figures)})
+    return {**report, "view": net.get("view", view), "application_key": net.get("application_key")}
 
 
 ASSET_KINDS = ("application_hosts", "devices", "unidentified", "conflicts")
@@ -1787,9 +2031,49 @@ def evidence_sources(system_key: str, evidence_id: str) -> dict[str, Any]:
                    if row["evidence_id"].upper() == evidence_id.upper()), None)
     if not target:
         raise HTTPException(404, "Evidence row was not found")
+    if work_dir(project).name == "csa-work-v2":
+        return _v2_evidence_sources(project, target)
     matches = _source_matches(project, target)
     return {"evidence": target, "sources": matches,
             "state": "found" if len(matches) == 1 else "ambiguous" if matches else "unavailable"}
+
+
+def _v2_evidence_sources(project: dict[str, str], target: dict[str, Any]) -> dict[str, Any]:
+    """Source links for a V2 evidence row, from its provenance (csa_docx.v2_access.source_provenance).
+
+    Only a canonical indexed path that resolves to a file inside the project's source boundary is
+    returned as a source. An ambiguous or unresolved row returns no source link: its candidates and
+    the reason are reported beside it so it reads as needing review. A rejected row (previous-CSA
+    evidence among them) is labelled rejected and offers no source."""
+    sys.path.insert(0, str(agents_dir() / "framework"))
+    from csa_docx import v2_access
+    db = work_dir(project) / "csa.sqlite"
+    if (target.get("review_state") or "").lower() == "rejected":
+        return {"evidence": target, "sources": [], "state": "rejected", "candidates": [], "unavailable": [],
+                "provenance": {"state": "rejected", "reason": "the evidence row is rejected and is not a current source"}}
+    provenance = v2_access.source_provenance(db, target["evidence_id"], target.get("source_title"))
+    allowed = source_roots(project)
+    sources, unavailable = [], []
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as con:
+        for rel_path in provenance["paths"]:
+            row = con.execute("SELECT rowid FROM indexed_file WHERE rel_path=?", (rel_path,)).fetchone()
+            path = resolve_indexed_path(project, rel_path)
+            if row is None:
+                unavailable.append({"rel_path": rel_path, "reason": "the cited path is no longer in the V2 index"})
+            elif not any(path == root or root in path.parents for root in allowed):
+                unavailable.append({"rel_path": rel_path, "reason": "the cited path is outside the project source boundary"})
+            elif not path.is_file():
+                unavailable.append({"rel_path": rel_path, "reason": "the source file is unavailable"})
+            else:
+                sources.append({"file_id": row[0], "rel_path": rel_path, "host": "", "status": "indexed"})
+    if provenance["state"] == "canonical":
+        state = "found" if sources and not unavailable else "unavailable"
+    else:
+        state = "ambiguous" if provenance["state"] == "ambiguous" else "unavailable"
+    return {"evidence": target, "sources": sources if state == "found" else [], "state": state,
+            "candidates": provenance["candidates"], "unavailable": unavailable,
+            "provenance": {"state": provenance["state"], "reason": provenance["reason"],
+                           "original_source": provenance["original_source"], "recorded": provenance["recorded"]}}
 
 
 @app.get("/api/systems/{system_key}/leads/{lead_id}/sources")

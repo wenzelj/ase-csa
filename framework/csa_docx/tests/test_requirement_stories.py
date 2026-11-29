@@ -243,6 +243,11 @@ def test_one_block_story_must_be_paragraphed_and_paragraphs_are_kept():
     assert A.parse(raw)["B1"]["story"] == "First para here.\n\nSecond para here."
 
 
+def test_five_sentence_story_is_not_allowed_to_remain_one_wall_of_text():
+    story = " ".join(f"Sentence number {i} says something about item{i} here." for i in range(5))
+    assert "STORY_NOT_PARAGRAPHED" in _story_codes(story)
+
+
 def test_multi_paragraph_story_is_rendered_as_paragraphs_and_replaced_as_a_range():
     from csa_docx import answer_sheet as AS
     assert AS.no_ids("A (E-001).") == "A."

@@ -41,6 +41,9 @@ _FIELD = re.compile(r"^(Facts|Summary|Story|Text|Unknown|Question|Rating reason|
 _PFX = r"(?:[a-z0-9][a-z0-9-]*:)?"                # another project's row: utcdtc:E-041 (estate member or system sibling)
 _ID = r"(?:" + _PFX + r"E-\d+|K-[0-9A-F]{6})"
 _FACT = re.compile(r"^[-*]\s+(?P<text>.+?)\s*(?:\((?P<ids>" + _ID + r"(?:\s*,\s*" + _ID + r")*)\))?\s*(?:\{(?P<meta>[^}]*)\})?\s*$")
+_INLINE_FACT_META = re.compile(
+    r"^(?P<text>.*?)(?:\s*[,;]\s*)basis\s*[:=]\s*(?P<basis>.*?)"
+    r"(?:\s*[,;]\s*)scope\s*[:=]\s*(?P<scope>.*?)\s*[\]})]?\s*$", re.I)
 _EID = re.compile(r"(?<![\w:-])" + _PFX + r"E-\d+\b")
 _XID = re.compile(r"^([a-z0-9][a-z0-9-]*):E-\d+$", re.I)   # a prefixed (other project's) ID
 _KID = re.compile(r"\bK-[0-9A-F]{6}\b")           # background knowledge passages, never evidence (knowledge.py)
@@ -49,6 +52,8 @@ _QWORD = re.compile(r"\b(whether|which|what|how|where|who|when)\b", re.I)   # qu
 _QRELATIVE = re.compile(r",\s*(?:which|who)\b[^,]*?\b(?:could|can|would|will|should|may|must)\s+(?:confirm|answer|say|tell|"
                         r"provide|check|verify)\b[^,]*$|\b(?:to|of|in|from|on|at|by|for|with|through|under|behind)\s+which\b", re.I)
 _ANYID = re.compile(r"(?<![\w:-])" + _ID + r"\b")
+_TRAILING_INLINE_IDS = re.compile(
+    r"\s*[\(\[](?:" + _ID + r"(?:\s*,\s*)?)+\s*[\)\]]\s*$", re.I)
 _HOST = re.compile(r"\b(?=[A-Z0-9]*\d)[A-Z][A-Z0-9]{6,}\b")
 _IP = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?\b")
 
@@ -57,6 +62,10 @@ def _has_name(text: str, name: str) -> bool:
     """name appears in text as a whole token: 10.40.228.9 is not found inside 10.40.228.97."""
     return re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w]|\.\d)", text, re.I) is not None
 BASES = ("observed", "documented", "stated", "background")
+_UNSUPPORTED_FIELD_HEADING = re.compile(
+    r"^\s*###\s+(Facts|Summary|Story|Text|Rows|Rating(?: reason)?|QUESTION)\b",
+    re.I,
+)
 
 
 # ---------------------------------------------------------------- parse
@@ -119,12 +128,29 @@ def parse(text: str) -> dict[str, dict]:
                 b[field] = b[field] + ("\n\n" if b[field] else "") + s
                 continue
             if field == "facts" and s.startswith(("-", "*")):
-                fm = _FACT.match(s)
+                # Prefer the tolerant inline form before the canonical `{...}` form.
+                # `_FACT` quite correctly allows a plain fact with no metadata, so
+                # trying it first would swallow malformed inline provenance as text.
+                inline = _INLINE_FACT_META.match(s.lstrip("-* "))
+                fm = _FACT.match(s) if not inline else None
                 meta = (fm.group("meta") or "") if fm else ""
                 basis, _, scope = meta.partition(";")
-                b["facts"].append({"text": (fm.group("text") if fm else s.lstrip("-* ")).strip(),
+                if inline:
+                    fact_text = _TRAILING_INLINE_IDS.sub("", inline.group("text"))
+                    # The canonical form uses ``(E-123)`` before the braces,
+                    # but older answer sheets used ``[E-123]`` followed by
+                    # ``basis=...``.  Keep those IDs in the audit record while
+                    # removing them from the customer-facing fact text.
+                    fact_text = _EID_RUN.sub("", fact_text)
+                    fact_text = _EMPTY_BR.sub(" ", fact_text)
+                    fact_text = re.sub(r"\s*[([{]\s*$", "", fact_text).strip()
+                    basis = inline.group("basis").strip()
+                    scope = re.sub(r"[\s\]\})\.,]+$", "", inline.group("scope")).strip()
+                else:
+                    fact_text = (fm.group("text") if fm else s.lstrip("-* ")).strip()
+                b["facts"].append({"text": fact_text,
                                    "ids": _ANYID.findall(fm.group("ids") or "") if fm else _ANYID.findall(s),
-                                   "basis": basis.strip().lower(), "scope": scope.strip(), "line": s})
+                                   "basis": _normalise_fact_basis(basis), "scope": scope.strip(), "line": s})
             elif field == "rows" and (s.startswith("|") or "|" in s):
                 raw = s if s.startswith("|") else "| " + s + " |"      # a row without pipe markers still answers the block
                 cells = [c.strip() for c in raw.strip().strip("|").split("|")]
@@ -199,9 +225,6 @@ _PROCESS_WORDING = re.compile(
 _NUMWORDS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
              "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
 _NUM = re.compile(r"\b(\d{1,3}|" + "|".join(_NUMWORDS) + r")\b(?!\.\d)", re.IGNORECASE)
-_HOSTNAME = re.compile(r"\b[A-Z]{3}PRD[A-Z]{3}\d{3}\b")
-
-
 def _n(tok: str) -> int:
     return int(tok) if tok.isdigit() else _NUMWORDS[tok.lower()]
 
@@ -244,7 +267,7 @@ HARD_CODES = {"CROSS_PROJECT_ONLY", "NOTE_TOO_LONG", "NOTE_NONE_AND_TEXT", "NOTE
               "STORY_NO_EVIDENCE_PATH", "STORY_STARTS_WITH_RATING", "STORY_RESTATES_RATING", "STORY_AND_TEXT",
               "STORY_SENTENCE_LONG", "STORY_LABEL", "STORY_PHRASE_REPEAT", "STORY_NOT_PARAGRAPHED", "STORY_SAME_OPENING",
               "SETTING_NOT_STATED", "TERM_NOT_EXPLAINED", "ROWS_DROPPED", "UNIVERSAL_CLAIM", "PROSE_NAME_UNSUPPORTED",
-              "ADDRESS_NOT_IN_EVIDENCE"}
+              "ADDRESS_NOT_IN_EVIDENCE", "CUSTOMER_METADATA", "ENVIRONMENT_COVERAGE"}
 
 #: Relaxed draft lane (cli.yaml draft_strictness: relaxed, the default for csa answer): the answer's job is to answer the
 #: question from the evidence, so only what makes it wrong or unusable stops it: evidence it cannot cite, a missing or
@@ -259,7 +282,7 @@ RELAXED_HARD = {"CROSS_PROJECT_ONLY", "QUESTION_MISSING", "EMPTY_ANSWER", "FACT_
                 "STORY_NO_EVIDENCE_PATH", "STORY_STARTS_WITH_RATING", "STORY_RESTATES_RATING",
                 "STORY_SENTENCE_LONG", "STORY_LABEL", "STORY_PHRASE_REPEAT", "STORY_NOT_PARAGRAPHED", "STORY_SAME_OPENING",
               "SETTING_NOT_STATED", "TERM_NOT_EXPLAINED", "ROWS_DROPPED", "UNIVERSAL_CLAIM", "PROSE_NAME_UNSUPPORTED", "ADDRESS_NOT_IN_EVIDENCE",
-                "SHARE_ACCESS_MISMATCH", "NAME_NOT_RECORDED", "UNNAMED_PEER", "DUPLICATE_BULLET", "OUT_OF_SCOPE", "REPEATS_TABLE", "ACRONYM_EXPANSION", "REGISTER_ROW_MISSING", "REGISTER_HOST_WRONG", "REGISTER_HOST_MISSING", "TEXT_TOO_LONG"}
+                "SHARE_ACCESS_MISMATCH", "NAME_NOT_RECORDED", "UNNAMED_PEER", "DUPLICATE_BULLET", "OUT_OF_SCOPE", "REPEATS_TABLE", "ACRONYM_EXPANSION", "REGISTER_ROW_MISSING", "REGISTER_HOST_WRONG", "REGISTER_HOST_MISSING", "TEXT_TOO_LONG", "CUSTOMER_METADATA", "ENVIRONMENT_COVERAGE"}
 #: Structural failures (kept for callers classifying diagnostics). Every remaining
 #: ERROR blocks document application after repair, including errors outside this set.
 FATAL_CODES = {"NO_SHEET", "QUESTION_MISSING", "EMPTY_ANSWER", "FACT_NO_EVIDENCE", "UNKNOWN_EVIDENCE", "RATING_INVALID",
@@ -806,6 +829,76 @@ def register_host_checks(sheet: dict[str, dict], card: dict) -> list[dict]:
                     out.append(_f("ERROR", "REGISTER_HOST_WRONG", q["id"],
                                   f"row \"{row[0][:60]}\", column {col}: {', '.join(wrong)} not in the captures for this name "
                                   f"(the captures give: {', '.join(sorted(allowed)) or 'none'})"))
+    return out
+
+
+def _register_hosts_in_cell(cell: str, register: dict) -> set[str]:
+    """Return host names present in a card register, without naming rules."""
+    known = {str(h).upper() for g in (register or {}).get("groups", [])
+             for h in g.get("hosts", []) if h}
+    known |= {str(u.get("host")).upper() for u in (register or {}).get("uncaptured", [])
+              if u.get("host")}
+    text = str(cell or "").upper()
+    return {h for h in known if re.search(r"(?<![A-Z0-9_-])" + re.escape(h) + r"(?![A-Z0-9_-])", text)}
+
+
+def host_register_parity_checks(sheet: dict[str, dict], card: dict) -> list[dict]:
+    """Check a host-first answer table against the card's scoped host register.
+
+    The card supplies host identities and the table supplies its own columns;
+    this remains generic across applications and hostname schemes.
+    """
+    reg = card.get("host_register") or {}
+    expected = {str(h).upper() for g in reg.get("groups", []) for h in g.get("hosts", []) if h}
+    if not expected:
+        return []
+    out: list[dict] = []
+    for q in card.get("questions", []):
+        if q.get("kind") != "register":
+            continue
+        cols = [str(c) for c in (q.get("columns") or [])]
+        if not cols or not re.search(r"host", cols[0], re.I):
+            continue
+        b = sheet.get(q["id"]) or {}
+        rows = (b.get("rows") or [])[1:]
+        seen = set().union(*(_register_hosts_in_cell(r[0] if r else "", reg) for r in rows)) if rows else set()
+        missing = sorted(expected - seen)
+        if missing:
+            out.append(_f("ERROR", "HOST_REGISTER_INCOMPLETE", q["id"],
+                          "the host register omits card-scoped hosts: " + ", ".join(missing)))
+        for idx, label in enumerate(cols[1:], start=1):
+            if not re.search(r"(?:site|location|environment|role|type)", label, re.I):
+                continue
+            empty = sorted({h for r in rows if idx >= len(r) or not str(r[idx]).strip()
+                            for h in _register_hosts_in_cell(r[0] if r else "", reg)})
+            if empty:
+                out.append(_f("ERROR", "HOST_REGISTER_FIELD_MISSING", q["id"],
+                              f"{label} is empty for: {', '.join(empty)}"))
+    return out
+
+
+_BROKEN_CITATION = re.compile(r"\(\s*(?:through|to)\s*\)|\b(?:through|to)\s*\)", re.I)
+_NEGATIVE_DEPENDENCY = re.compile(r"\b(?:no|not\s+any|none)\b[^.]{0,100}\b(?:dependenc|connection|flow|interface|external)\w*\b", re.I)
+_POSITIVE_DEPENDENCY = re.compile(r"\b(?:connection|flow|interface|dependenc|external)\w*\b", re.I)
+
+
+def evidence_consistency_checks(sheet: dict[str, dict], card: dict) -> list[dict]:
+    """Flag broken citation fragments and broad negative claims contradicted by evidence."""
+    out: list[dict] = []
+    for qid, block in sheet.items():
+        positive = [row.get("id", "") for row in (card.get("evidence", {}).get(qid, {}).get("rows", []))
+                    if row.get("status") == "VERIFIED" and _POSITIVE_DEPENDENCY.search(row.get("claim") or "")]
+        texts = [block.get("summary") or "", block.get("story") or "", block.get("text") or ""]
+        texts += [f.get("text") or "" for f in block.get("facts", [])]
+        texts += [" | ".join(r) for r in block.get("rows", [])[1:]]
+        for value in texts:
+            if _BROKEN_CITATION.search(value):
+                out.append(_f("ERROR", "MALFORMED_CITATION", qid,
+                              "the answer contains an incomplete evidence range; remove it or restore both evidence IDs"))
+            if positive and _NEGATIVE_DEPENDENCY.search(value):
+                out.append(_f("WARN", "NEGATIVE_CLAIM_CONTRADICTED", qid,
+                              "the answer makes a broad dependency/connection absence claim while verified evidence "
+                              f"contains related rows ({', '.join(positive[:5])}); qualify the scope"))
     return out
 
 
@@ -1582,6 +1675,62 @@ def register_answer_checks(sheet: dict[str, dict], card: dict, matrix: dict[str,
     return out
 
 
+_PRODUCTION_ENV = re.compile(r"\bproduction\b", re.I)
+_NONPRODUCTION_ENV = re.compile(r"\b(?:uat|test|testing|development|dev|pre[- ]?production)\b", re.I)
+
+
+def environment_priority_questions(card: dict) -> list[str]:
+    """Return card blocks whose evidence spans production and non-production environments."""
+    out = []
+    for q in card.get("questions", []):
+        qid = q.get("id")
+        evidence = card.get("evidence", {}).get(qid, {})
+        source = " ".join(str(row.get("claim", "")) for row in evidence.get("rows", []) if isinstance(row, dict))
+        if _PRODUCTION_ENV.search(source) and _NONPRODUCTION_ENV.search(source):
+            out.append(str(qid))
+    return out
+
+
+def environment_coverage_checks(sheet: dict[str, dict], card: dict) -> list[dict]:
+    """Require narratives to prioritise production when evidence also covers non-production environments."""
+    out = []
+    for q in card.get("questions", []):
+        qid = q.get("id")
+        b = sheet.get(qid) or {}
+        facts = " ".join(f.get("text", "") for f in b.get("facts", []))
+        if not (_PRODUCTION_ENV.search(facts) and _NONPRODUCTION_ENV.search(facts)):
+            continue
+        prose = " ".join(str(b.get(k) or "") for k in ("summary", "story", "text"))
+        if not prose.strip():
+            continue
+        if not _PRODUCTION_ENV.search(prose):
+            out.append(_f("ERROR", "ENVIRONMENT_COVERAGE", qid,
+                          "the evidence covers production and non-production environments, but the Summary/Story does not state production"))
+            continue
+        # Observation and register blocks may deliberately contain only rows.
+        # Their Facts can mention production and UAT while their document-facing
+        # prose is empty; ordering is meaningful only when both environments are
+        # actually present in the prose being checked.
+        if not _NONPRODUCTION_ENV.search(prose):
+            continue
+        # Summary is already required to lead with the decision.  Check the
+        # Story independently as well, otherwise a production-first Summary
+        # can mask a Story that opens with UAT and only mentions production at
+        # the end.
+        story = str(b.get("story") or b.get("text") or "")
+        story_prod = _PRODUCTION_ENV.search(story)
+        story_nonprod = _NONPRODUCTION_ENV.search(story)
+        first_prod = (story_prod or _PRODUCTION_ENV.search(prose)).start()
+        first_nonprod = (story_nonprod or _NONPRODUCTION_ENV.search(prose)).start()
+        if story_prod and story_nonprod:
+            first_prod = story_prod.start()
+            first_nonprod = story_nonprod.start()
+        if first_nonprod < first_prod:
+            out.append(_f("ERROR", "ENVIRONMENT_COVERAGE", qid,
+                          "production must be stated before UAT, test or development detail when both environments are evidenced"))
+    return out
+
+
 def flow_coverage(sheet: dict[str, dict], card: dict) -> list[dict]:
     """FLOW_NOT_COVERED (an error when the frame is "strict", else a warning): every flow that crosses the OT boundary (the frame's coverage targets) is cited in a
     requirement or narrative block (Drawbridge Impact), or named on an QUESTION: line there; a table row alone does not
@@ -2119,7 +2268,7 @@ def note_text(b: dict) -> str:
     """The note as it goes into the document: Text if written, else the facts as sentences."""
     if b.get("text"):
         return no_ids(" ".join(b["text"].split()))
-    return " ".join(_sentence(f) for f in b["facts"]).strip()
+    return " ".join(_fact_prose(f) for f in b["facts"]).strip()
 
 
 def _content(s: str) -> set[str]:
@@ -2308,23 +2457,221 @@ def block_checks(blk: str, card: dict, qid: str, matrix: dict[str, dict] | None 
     return [f for f in res["findings"] if f["level"] == "ERROR" and f.get("question") == qid and f["code"] not in deferred]
 
 
+
+# ---------------------------------------------------------------------------
+# S626: V2 structured-facts preflight
+# ---------------------------------------------------------------------------
+#
+# A V2 answer run is validated against its native subsection evidence package,
+# not a compatibility CSV.  The structured fact layer runs first (before any
+# prose-quality check): a fact that names a host the package does not
+# support, a zone the package does not place it in, a rating outside the
+# card's rating set, or an evidence ID neither the package nor its bounded card additions carry fails here,
+# before the sheet is ever rendered into the document.
+#
+# Legacy cards (V1 projects, or explicitly marked compatibility runs) carry
+# no package; this layer returns no findings and the existing validator path
+# is unchanged.
+
+
+def _pkg_evidence(pkg: dict, card: dict | None = None) -> tuple[dict[str, dict], set[str]]:
+    """({EVIDENCE_ID: row}, hosts the package supports) from a V2 package.
+
+    Card-level bounded additions are accepted as part of the same V2 evidence
+    boundary. They are produced when the card retains a relevant row that was
+    outside the native package's evidence limit, so the writer and validator do
+    not disagree about valid citations.
+    """
+    if not isinstance(pkg, dict):
+        return {}, set()
+    rows: dict[str, dict] = {}
+    hosts: set[str] = set()
+    for f in pkg.get("evidence", []):
+        if not isinstance(f, dict):
+            continue
+        ids = f.get("evidence_ids")
+        if not isinstance(ids, list):
+            ids = [f.get("evidence_id")] if f.get("evidence_id") else []
+        for i in ids:
+            i = str(i).upper()
+            if i and i not in rows:
+                rows[i] = f
+    for k in ("owned", "peers", "external"):
+        hosts |= {str(h).upper() for h in (pkg.get("hosts") or {}).get(k, [])}
+    for slice_data in ((card or {}).get("v2_evidence_slices") or {}).values():
+        for f in slice_data.get("evidence", []) if isinstance(slice_data, dict) else []:
+            if isinstance(f, dict):
+                i = str(f.get("evidence_id") or "").upper()
+                if i and i not in rows:
+                    rows[i] = f
+    additions = dict(pkg.get("card_evidence_additions") or {})
+    # Once a V2 slice is embedded, it is the complete evidence boundary.  The
+    # raw card projections remain available for compatibility cards only.
+    if not (card or {}).get("v2_evidence_slices"):
+        for qblock in ((card or {}).get("evidence") or {}).values():
+            extras = {"rows": [], "cut_ids": qblock.get("cut", []), "digest_ids": qblock.get("digest_ids", [])}
+            extras["rows"] = qblock.get("rows", [])
+            additions.setdefault("_card", extras)
+    for block in additions.values():
+        for f in block.get("rows", []):
+            if not isinstance(f, dict):
+                continue
+            i = str(f.get("id") or "").upper()
+            if i and i not in rows:
+                rows[i] = {"evidence_id": i, "text": f.get("claim") or f.get("excerpt") or ""}
+        for i in list(block.get("cut_ids", [])) + list(block.get("digest_ids", [])):
+            i = str(i).upper()
+            if i and i not in rows:
+                rows[i] = {"evidence_id": i, "text": ""}
+    return rows, hosts
+
+
+def structured_findings(sheet: dict[str, dict], card: dict, pkg: dict) -> list[dict]:
+    """The structured fact checks for one V2 answer sheet against its package.
+
+    Runs before prose validation (``validate``): unsupported hosts, ratings
+    and evidence IDs fail here, so a sheet that fails them never reaches the
+    document. Every finding is an ERROR naming its block."""
+    if not isinstance(pkg, dict):
+        return []
+    rows, hosts = _pkg_evidence(pkg, card)
+    v2_host = re.compile(r"\b[A-Z]{3,}[A-Z0-9-]*\d{2,6}\b")
+    ratings = {str(r) for r in card.get("ratings") or []}
+    out: list[dict] = []
+
+    def check_ids(qid: str, ids: list[str]) -> None:
+        for raw in ids:
+            i = raw.upper()
+            if _EID.fullmatch(i) and i not in rows:
+                out.append(_f("ERROR", "UNKNOWN_EVIDENCE", qid,
+                               f"{i} is not in the subsection evidence package"))
+
+    def check_zone(qid: str, text: str, ids: list[str]) -> None:
+        if not re.search(r"\bin\s+OT\b", text, re.I):
+            return
+        cited = " ".join((rows.get(i.upper(), {}).get("text") or
+                          rows.get(i.upper(), {}).get("claim") or "")
+                         for i in ids if i.upper() in rows).upper()
+        hosts_named = (set(_HOST.findall(text)) | set(v2_host.findall(text)))
+        unsupported = sorted(h for h in hosts_named if h.upper() not in cited)
+        if unsupported:
+            out.append(_f("ERROR", "ZONE_FACT_NOT_BACKED", qid,
+                           f"the native evidence package does not place {', '.join(unsupported)} in OT"))
+
+    for qid, b in sheet.items():
+        if qid.startswith("F"):
+            continue
+        if b.get("rating") and ratings and b["rating"] not in ratings:
+            out.append(_f("ERROR", "RATING_INVALID", qid,
+                          f"rating '{b['rating']}' is not one of the card's ratings ({', '.join(sorted(ratings))})"))
+        for fact in b.get("facts", []):
+            ids = list(fact.get("ids", []))
+            check_ids(qid, ids)
+            check_zone(qid, f"{fact.get('text', '')} {fact.get('scope', '')}", ids)
+            if not hosts or fact.get("basis") == "background":
+                continue
+            cited = " ".join((rows.get(i.upper(), {}).get("text") or
+                              rows.get(i.upper(), {}).get("claim") or "")
+                            for i in fact.get("ids", []) if i.upper() in rows)
+            seen = cited.upper()
+            for h in (set(_HOST.findall(fact.get("scope") or ""))
+                      | set(_HOST.findall(fact.get("text") or ""))
+                      | set(v2_host.findall(fact.get("scope") or ""))
+                      | set(v2_host.findall(fact.get("text") or ""))):
+                if h.upper() not in hosts and h.upper() not in seen:
+                    out.append(_f("ERROR", "HOST_NOT_SUPPORTED", qid,
+                                  f"{h} is not a host the subsection evidence package supports"))
+                    break
+        for row in b.get("rows", []):
+            text = " | ".join(str(cell) for cell in row)
+            ids = _EID.findall(text)
+            check_ids(qid, ids)
+            check_zone(qid, text, ids)
+        for bullet in b.get("bullets", []):
+            text = str(bullet)
+            ids = _EID.findall(text)
+            check_ids(qid, ids)
+            check_zone(qid, text, ids)
+    return out
+
+
+def v2_plan_findings(sheet: dict[str, dict], card: dict) -> list[dict]:
+    """Validate that the V2 answer plan and evidence slices agree and are executed."""
+    plans = card.get("v2_answer_plan") or {}
+    slices = card.get("v2_evidence_slices") or {}
+    if not plans or not slices:
+        return []
+    out = []
+    for qid, plan in plans.items():
+        slice_data = slices.get(qid) or {}
+        plan_ids = {str(i).upper() for i in plan.get("allowed_evidence_ids", [])}
+        slice_ids = {str(i).upper() for i in slice_data.get("allowed_evidence_ids", [])}
+        if plan_ids != slice_ids:
+            out.append(_f("ERROR", "V2_PLAN_SLICE_MISMATCH", qid,
+                          "the answer plan and evidence slice have different allowed evidence IDs"))
+        block = sheet.get(qid)
+        if not block:
+            continue
+        cited = {str(i).upper() for fact in block.get("facts", []) for i in fact.get("ids", [])}
+        cited |= {str(i).upper() for row in block.get("rows", []) for cell in row for i in _EID.findall(str(cell))}
+        cited |= {str(i).upper() for item in block.get("bullets", []) for i in _EID.findall(str(item))}
+        for point in plan.get("required_points", []):
+            ids = {str(i).upper() for i in point.get("evidence_ids", [])}
+            if ids and not (ids & cited):
+                out.append(_f("WARN", "V2_PLAN_POINT_NOT_ANSWERED", qid,
+                              f"required point is not covered by the answer: {point.get('fact', '')[:180]}"))
+    return out
+
+
 def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None = None,
              ratings: list[str] | None = None, new_ids: set[str] | None = None, draft: bool = False,
              previous: dict[str, dict] | None = None, relaxed: bool = False) -> dict:
     """Findings for a parsed sheet against its card. ERROR blocks rendering; WARN is reported.
     ``draft`` keeps only HARD_CODES as errors (the draft lane)."""
     findings: list[dict] = []
+    # Models sometimes return Markdown headings ("### Facts") even though the
+    # answer contract is deliberately the label form ("Facts:").  Those lines
+    # are otherwise silently ignored by parse(), leaving an apparently empty
+    # block that can fail much later in the renderer.  Reject the contract
+    # mismatch here, before any change file or DOCX work is attempted.
+    for qid, block in sheet.items():
+        unsupported = [line.strip() for line in str(block.get("raw", "")).splitlines()
+                       if _UNSUPPORTED_FIELD_HEADING.match(line)]
+        if unsupported:
+            findings.append(_f("ERROR", "INVALID_ANSWER_FORMAT", qid,
+                               "unsupported Markdown field heading; use the answer contract labels with colons "
+                               "(for example 'Facts:' and 'Rows:')"))
     matrix = matrix or {}
-    allowed = {r["id"].upper() for p in card.get("evidence", {}).values() for r in p.get("rows", [])}
-    # rows the card lists as "more rows not shown" are this section's evidence too: the card cut them
-    # for length, not relevance, so citing one is allowed (UNKNOWN_EVIDENCE still checks the matrix)
-    allowed |= {i.upper() for p in card.get("evidence", {}).values() for i in p.get("cut", [])}
-    allowed |= {i.upper() for p in card.get("evidence", {}).values() for i in p.get("digest_ids", [])}
-    allowed |= {i.upper() for i in (card.get("frame") or {}).get("network_ids", [])}      # the register's own rows (Network answers)
-    allowed |= {i.upper() for i in (card.get("frame") or {}).get("entity_ids", [])}       # the rows about the servers the settings name
-    allowed |= {i.upper() for i in (new_ids or set())}
+    pkg = card.get("package")
+    if isinstance(pkg, dict) and pkg.get("package_version"):
+        # V2 simple answers have one boundary: the native package supplied to
+        # the writer. The validator must not widen it with card/frame/plan
+        # projections or compatibility additions.
+        allowed = {
+            str(i).upper()
+            for row in pkg.get("evidence", []) if isinstance(row, dict)
+            for i in (row.get("evidence_ids") or ([row.get("evidence_id")] if row.get("evidence_id") else []))
+        }
+    else:
+        allowed = {r["id"].upper() for p in card.get("evidence", {}).values() for r in p.get("rows", [])}
+        # Legacy cards retain their existing bounded card/frame/matrix rules.
+        allowed |= {i.upper() for p in card.get("evidence", {}).values() for i in p.get("cut", [])}
+        allowed |= {i.upper() for p in card.get("evidence", {}).values() for i in p.get("digest_ids", [])}
+        allowed |= {i.upper() for i in (card.get("frame") or {}).get("network_ids", [])}
+        allowed |= {i.upper() for i in (card.get("frame") or {}).get("entity_ids", [])}
+        allowed |= {i.upper() for i in (card.get("frame") or {}).get("ids", [])}
+        for slice_data in (card.get("v2_evidence_slices") or {}).values():
+            if isinstance(slice_data, dict):
+                allowed |= {str(i).upper() for i in slice_data.get("allowed_evidence_ids", [])}
+        allowed |= {i.upper() for i in (new_ids or set())}
+    from csa_docx import answer_preflight
+    findings += answer_preflight.findings(sheet, card, allowed)
+    if isinstance(pkg, dict) and pkg.get("package_version"):
+        # S626: the structured fact layer runs before any prose-quality check
+        findings += structured_findings(sheet, card, pkg)
+    if not (isinstance(pkg, dict) and pkg.get("package_version")):
+        findings += v2_plan_findings(sheet, card)
     allowed |= {i.upper() for k in card.get("keep", []) for i in k.get("evidence_ids", [])}
-    allowed |= {i.upper() for i in (card.get("frame") or {}).get("ids", [])}   # the analysis frame's findings
     background = {i.upper() for i in card.get("background_ids", [])}   # K- passages on the card's background section
     ratings = ratings or card.get("ratings") or ["Met", "Partially Met", "Not Met", "Not Applicable"]
     qs = {q["id"]: q for q in card["questions"]}
@@ -2416,10 +2763,15 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
                                        "write two sentences, or join the parts with a comma and 'and' or 'but'"))
                     break
         # nothing about the framework's own search may reach the document, whatever the question kind
-        prose = [("Summary", b.get("summary") or ""), ("Text", b.get("text") or "")] + [("fact", f["text"]) for f in b["facts"]] + \
+        prose = [("Summary", b.get("summary") or ""), ("Story", b.get("story") or ""),
+                 ("Text", b.get("text") or "")] + [("fact", f["text"]) for f in b["facts"]] + \
                 [("bullet", x) for x in b["bullets"]] + [("unknown", u) for u in b["unknown"]] + \
                 [("row", " | ".join(c)) for c in b["rows"]]
         for where, s_ in prose:
+            if where not in ("fact", "row") and has_document_metadata(s_):
+                findings.append(_f("ERROR", "CUSTOMER_METADATA", qid,
+                                   f"{where} contains framework provenance metadata; keep basis, scope and evidence IDs in audit fields only: {s_[:90]}"))
+                break
             m = _PROCESS_WORDING.search(s_ or "")
             if m:
                 findings.append(_f("ERROR", "PROCESS_AS_SUBJECT", qid,
@@ -2614,13 +2966,13 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
                 role_of = {h: g["role"] for g in reg["groups"] for h in g["hosts"]}
                 listed: dict[str, list[int]] = {}
                 for n, r in enumerate(data):
-                    for h in _HOSTNAME.findall(r[0]):
+                    for h in _register_hosts_in_cell(r[0], reg):
                         listed.setdefault(role_of.get(h, h), []).append(n)
                 split = sorted(role for role, ns in listed.items() if len(set(ns)) > 1 and role in {g["role"] for g in reg["groups"]})
                 if split:
                     findings.append(_f("ERROR", "HOSTS_NOT_GROUPED", qid,
                                        f"one row per role group: these roles are spread over several rows: {', '.join(split)}"))
-                seen = {h for r in data for h in _HOSTNAME.findall(r[0])}
+                seen = {h for r in data for h in _register_hosts_in_cell(r[0], reg)}
                 missing = sorted(set(role_of) - seen)
                 if missing:
                     findings.append(_f("ERROR", "HOSTS_MISSING", qid,
@@ -2650,6 +3002,8 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
     findings += text_length_checks(sheet, card)
     findings += register_completeness_checks(sheet, card)
     findings += register_host_checks(sheet, card)
+    findings += host_register_parity_checks(sheet, card)
+    findings += evidence_consistency_checks(sheet, card)
     findings += absence_checks(sheet, card)
     findings += direction_checks(sheet, card)
     findings += glossary_checks(sheet, card)
@@ -2657,6 +3011,7 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
     findings += prose_name_checks(sheet, card, matrix)
     findings += facts_disagree_checks(sheet, matrix)
     findings += register_answer_checks(sheet, card, matrix)
+    findings += environment_coverage_checks(sheet, card)
     findings += repeated_unknown_checks(sheet, card)
     findings += practice_checks(sheet, card)
     findings += subject_checks(sheet, card)
@@ -2670,6 +3025,20 @@ def validate(sheet: dict[str, dict], card: dict, matrix: dict[str, dict] | None 
     for qid in sheet:
         if qid not in qs and not qid.startswith("F"):
             findings.append(_f("WARN", "EXTRA_BLOCK", qid, "this question is not on the card"))
+    # V2 has a deliberately small blocking gate.  Evidence identity, scope,
+    # answer shape and rating errors block; prose/style and plan-coverage
+    # findings remain advisory so the writer can finish a usable answer.
+    if card.get("v2_answer_plan") or card.get("v2_evidence_slices"):
+        v2_blocking = {
+            "UNKNOWN_EVIDENCE", "EVIDENCE_NOT_ON_CARD", "RATING_INVALID",
+            "QUESTION_MISSING", "EMPTY_ANSWER", "FACT_NO_EVIDENCE",
+            "HOST_NOT_SUPPORTED", "ZONE_FACT_NOT_BACKED", "CROSS_PROJECT_SCOPE",
+            "CROSS_PROJECT_ONLY", "V2_PLAN_SLICE_MISMATCH", "FRAME_UNCOVERED", "ENVIRONMENT_COVERAGE",
+        }
+        for finding in findings:
+            if finding.get("level") == "ERROR" and finding.get("code") not in v2_blocking:
+                finding["level"] = "WARN"
+                finding["tier"] = "advisory"
     if draft:
         hard = RELAXED_HARD if relaxed else HARD_CODES
         for x in findings:
@@ -2694,21 +3063,79 @@ def _sentence(fact: dict) -> str:
     return t if t.endswith((".", "!", "?")) else t + "."
 
 
+def _fact_prose(fact: dict) -> str:
+    """The fact's customer-facing sentence, never its evidence metadata."""
+    return no_ids(_sentence(fact))
+
+
 _EID_PAREN = re.compile(r"\s*\((?:" + _PFX + r"E-\d+(?:\s*,\s*)?)+\)")
 _EID_RUN = re.compile(r"\s*(?<![\w:-])" + _PFX + r"E-\d+\b(?:\s*,\s*" + _PFX + r"E-\d+\b)*")
 _EMPTY_BR = re.compile(r"[\[\(][\s,;]*[\]\)]")
+_DANGLING_OPEN = re.compile(r"[\[\(\{]\s*(?=[.!?,;]|$)")
+_FACT_META = re.compile(
+    r"\s*(?:[,;]\s*)?basis\s*[:=].*?(?:[,;]\s*)scope\s*[:=].*?(?:[\]}\)])?"
+    r"(?=\s*(?:[.!?]|$))", re.I)
+_LABELLED_FACT_META = re.compile(
+    r"\s*\(?\s*Evidence:\s*.*?\bBasis:\s*.*?\bScope:\s*.*?(?:\.\s*)?[\)\]]?"
+    r"(?=\s*(?:[.!?]|$))", re.I)
+_STANDALONE_FACT_META = re.compile(
+    r"\s*(?:[,;]\s*)?(?:basis|scope)\s*[:=].*?(?=\s*(?:[.!?]|$))", re.I)
+_STATUS_MARKERS = r"observed|documented|stated|background|not[_ -]?found|unknown|inferred|configured|unconfirmed|conflicting|attempted|declared|unenforced|inactive|verified"
+_BRACED_FACT_META = re.compile(
+    r"\s*\{\s*(?:" + _STATUS_MARKERS + r")\b[^}]*\}", re.I)
+_UNCLOSED_BRACED_FACT_META = re.compile(
+    r"\s*\{\s*(?:" + _STATUS_MARKERS + r")\b[^}\n]*(?=\s*(?:[.!?,]|$))", re.I)
+_PROVENANCE_LABEL = re.compile(
+    r"\s*(?:(?:carry|contain|include)\s+(?:a\s+)?)?(?:with\s+)?"
+    r"provenance\s+(?:warning|metadata|details)\b", re.I)
+
+
+def _normalise_fact_basis(value: str) -> str:
+    """Reduce legacy provenance labels to the four answer-sheet basis values.
+
+    Older cards sometimes emitted ``basis=VERIFIED ...`` or put a source
+    description after the status word.  The description remains in the scope
+    metadata, while the validator receives the controlled basis value it
+    expects.  This is parsing normalisation only; the renderer still removes
+    all of the metadata before it reaches the customer document.
+    """
+    value = (value or "").strip().lower()
+    m = re.match(r"(observed|documented|stated|background|verified|declared|configured|unconfirmed|inferred|attempted)\b", value)
+    if not m:
+        return value
+    return {
+        "verified": "observed",
+        "configured": "observed",
+        "declared": "stated",
+        "inferred": "stated",
+        "unconfirmed": "stated",
+        "attempted": "observed",
+    }.get(m.group(1), m.group(1))
+
+
+def has_document_metadata(text: str) -> bool:
+    """Whether customer-facing text still contains framework evidence metadata."""
+    return any(pattern.search(text or "") for pattern in (
+        _LABELLED_FACT_META, _FACT_META, _STANDALONE_FACT_META,
+        _BRACED_FACT_META, _UNCLOSED_BRACED_FACT_META, _PROVENANCE_LABEL))
 
 
 def no_ids(s: str) -> str:
-    """Document text never carries evidence IDs: they stay in Facts, Why and the Fact audit.
+    """Document text never carries evidence metadata: it stays in the answer audit.
 
-    Brackets or parentheses that hold only evidence IDs and punctuation are removed with them,
-    so a cell like "hosts [E-043, E-097]" or "events [E-487]" loses the ID reference without
-    leaving ``[,]`` or ``[]`` behind. Brackets that carry real content are left alone."""
+    Evidence IDs and basis/scope metadata are retained in the answer sheet and Fact audit,
+    but never written into customer-facing CSA prose."""
+    s = _LABELLED_FACT_META.sub("", s)
+    s = _FACT_META.sub("", s)
+    s = _STANDALONE_FACT_META.sub("", s)
+    s = _BRACED_FACT_META.sub("", s)
+    s = _UNCLOSED_BRACED_FACT_META.sub("", s)
+    s = _PROVENANCE_LABEL.sub("", s)
     s = _EID_PAREN.sub("", s)
     s = _EID_RUN.sub("", s)
     while True:
         t = _EMPTY_BR.sub("", s)
+        t = _DANGLING_OPEN.sub("", t)
         t = re.sub(r"\s+([;,.|])", r"\1", t)
         t = re.sub(r"(?<=\w),+", ",", t)
         t = re.sub(r"\s{2,}", " ", t).strip(" ,;")
@@ -2757,6 +3184,15 @@ def render_records(sheet: dict[str, dict], card: dict, node: dict, section: str,
         nonlocal n
         eid = f"S{section}-E{n}"
         n += 1
+        # ``facts`` are intentionally retained as internal audit material, but
+        # ``text`` is customer-bound prose.  Enforce the boundary at the single
+        # record-construction point so a new metadata spelling cannot leak into
+        # a change record/DOCX even when a writer bypasses an earlier validator.
+        if text and has_document_metadata(text):
+            cleaned = no_ids(text)
+            if has_document_metadata(cleaned):
+                raise ValueError(f"{eid}: customer prose still contains framework metadata after sanitisation")
+            text = cleaned
         fl = "\n".join(facts) if facts else "- (no facts: see Why)"
         body = ("" if do == "Delete" else "**Text:**\n\n" + "\n".join("> " + x for x in text.splitlines()) + "\n\n")
         recs.append(f"### {eid} - {title}\n\n**Where:** `{where}` -- currently: \"{_quote(current)}\"\n\n**Do:** {do}\n\n"
@@ -2791,7 +3227,7 @@ def render_records(sheet: dict[str, dict], card: dict, node: dict, section: str,
             req = next((r for r in p.get("requirements", []) if r["id"] == q["req_id"]), None)
             if not req:
                 continue
-            observed = " ".join(_sentence(f) for f in b["facts"]) or "Not Applicable to the system in scope."
+            observed = " ".join(_fact_prose(f) for f in b["facts"]) or "Not Applicable to the system in scope."
             if card.get("requirement_stories") and b.get("summary"):
                 observed = no_ids(" ".join(b["summary"].split()))
             elif b.get("text"):
@@ -2820,6 +3256,11 @@ def render_records(sheet: dict[str, dict], card: dict, node: dict, section: str,
                                  "occurrence": 1, "table": 1}), "set_count": len(data)})
             texts = p.get("row_texts", [])
             doc_cols = q.get("document_columns")
+            if doc_cols and not b["rows"]:
+                raise ValueError(
+                    f"{q['id']} has no parsed table header; the answer must contain a Rows: table "
+                    f"with columns: {' | '.join(doc_cols)}"
+                )
             if doc_cols and [c.strip() for c in b["rows"][0]] != [c.strip() for c in doc_cols]:
                 record(f"{p.get('label') or p.get('facet') or node['title']}: column headings", f"{p['table']}-R1",
                        " | ".join(doc_cols), [f"- [{q['id']}] {' | '.join(b['rows'][0])}"], " | ".join(b["rows"][0]),
@@ -2833,7 +3274,7 @@ def render_records(sheet: dict[str, dict], card: dict, node: dict, section: str,
                              f"Evidence {', '.join(sorted(set(_EID.findall(' '.join(row))))) or 'see the row'}.",
                              f"Row {k - 1} of {p.get('label') or p.get('facet') or 'the table'} from the evidence.")
         elif q["kind"] == "narrative":
-            text = " ".join(_sentence(f) for f in b["facts"])
+            text = " ".join(_fact_prose(f) for f in b["facts"])
             if b.get("text"):
                 text = "\n".join(no_ids(" ".join(par.split())) for par in b["text"].split("\n\n") if par.strip())
             if b["unknown"]:
@@ -2885,7 +3326,7 @@ def render_records(sheet: dict[str, dict], card: dict, node: dict, section: str,
         elif q["kind"] == "findings":
             holders = [(pid, t) for pid, t in zip(p.get("pids", []), p.get("bullets", []))]
             free = [(pid, t) for pid, t in holders if t.startswith("[")]
-            bullets = b["bullets"] or [_sentence(f) for f in b["facts"]]
+            bullets = b["bullets"] or [_fact_prose(f) for f in b["facts"]]
             if replace_bullets and bullets:
                 # Draft lane: the answer replaces every bullet under the heading (placeholders and the text an
                 # earlier run wrote), so a re-run never stacks a second copy beside the first.

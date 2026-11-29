@@ -9,6 +9,7 @@
     "Asset Inventory"
   ],
   "basis": "Scope map 3.1 Must explain; SEP-GEN-01 and 03.",
+  "register_columns": ["Host(s)", "Site / Location", "Role"],
   "slots": [
     {
       "id": "S1",

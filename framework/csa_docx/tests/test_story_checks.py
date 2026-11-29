@@ -38,6 +38,10 @@ def test_story_text_passes():
     assert _codes("All three plant networks send their data to the historian pair.") == {}
 
 
+def test_internal_metadata_in_text_is_blocked():
+    assert _codes("The hosts use enterprise time. {not_found")['INTERNAL_METADATA_IN_TEXT'] == "ERROR"
+
+
 def test_missing_facts_warns_and_facts_parse():
     assert _codes("The historian pair collects the data.", facts="")["NO_FACTS"] == "WARN"
     recs = parse_change_records(REC.format(text="x", facts="**Facts:**\n- A fact (E-001)\n\n"))

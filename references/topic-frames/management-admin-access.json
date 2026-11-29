@@ -55,7 +55,15 @@
         ]
       },
       "search": [
-        "TermService"
+        "TermService",
+        "Remote Desktop Services",
+        "Configuration Manager Remote Control"
+      ],
+      "look_for": [
+        "records TermService",
+        "service inventory",
+        "Remote Desktop Services",
+        "Configuration Manager Remote Control"
       ]
     },
     {
@@ -81,6 +89,8 @@
         "WinRM"
       ],
       "look_for": [
+        "Remote Desktop Services",
+        "Configuration Manager Remote Control",
         "RDP",
         "3389",
         "WinRM",

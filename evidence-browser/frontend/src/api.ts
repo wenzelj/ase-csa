@@ -1,4 +1,4 @@
-import type { AliasPreview, DeviceEditResult, DevicePayload, PromptList, PromptPreview, JobLogPage, IntakeSnapshot, IntakeErrors, DraftSnapshot, WordReview, ReviewSubmit, ReviewJob, ReviewJobResponse, ReviewLatest, AuthorSetup, AuthorSubmit, AuthorJobResponse, AuthorOptions, CleanupSubmit, CleanupJobResponse, CleanupLatest, CleanupPreflight, BuildSetup, BuildOutcome, AuditSnapshot } from "./types";
+import type { AliasPreview, DeviceEditResult, DevicePayload, PromptList, PromptPreview, JobLogPage, IntakeSnapshot, IntakeErrors, DraftSnapshot, ImproveSnapshot, ImproveDetail, WordReview, ReviewSubmit, ReviewJob, ReviewJobResponse, ReviewLatest, AuthorSetup, AuthorSubmit, AuthorJobResponse, AuthorOptions, CleanupSubmit, CleanupJobResponse, CleanupLatest, CleanupPreflight, BuildSetup, BuildOutcome, AuditSnapshot } from "./types";
 
 export async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -16,6 +16,7 @@ export type NewApplicationPreview = { status: "READY" | "BLOCKED"; errors: { fie
 export type NewApplicationCommit = { status: "READY" | "BLOCKED" | "ERROR"; errors?: { field: string; code: string; message: string }[]; project_key?: string; paths?: Record<string, string> };
 export type WorkingDocumentOptions = { project_key: string; project_root: string; configured_path: string; legacy_path: string; candidates: { relative_path: string; size: number }[]; max_upload_bytes: number; templates: { id: string; label: string; source: "application" | "shared" }[]; suggested_output: string };
 export type WorkingDocumentResult = { status: "READY" | "BLOCKED"; project_key?: string; working_docx?: string; legacy_docx?: string; errors?: { field: string; code: string; message: string }[] };
+export type MigrationStatus = { status: string; prepared: boolean; can_migrate: boolean; mapped: number; unmapped: number; blocks: number; legacy_docx: string; working_docx: string; legacy_exists: boolean; working_exists: boolean; map_report: string };
 
 export function fetchWorkingDocumentOptions(system: string) {
   return api<WorkingDocumentOptions>(`/api/systems/${encodeURIComponent(system)}/working-document`);
@@ -32,6 +33,10 @@ export function selectLegacyDocument(system: string, relativePath: string) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ relative_path: relativePath }),
   });
 }
+
+export function fetchMigrationStatus(system: string) { return api<MigrationStatus>(`/api/systems/${encodeURIComponent(system)}/migration`); }
+export function prepareMigration(system: string) { return api<{ job: import("./types").ReviewJob }>(`/api/systems/${encodeURIComponent(system)}/migration/prepare`, { method: "POST" }); }
+export function doMigration(system: string, prepareJobId: string) { return api<{ job: import("./types").ReviewJob }>(`/api/systems/${encodeURIComponent(system)}/migration/do`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prepare_job_id: prepareJobId }) }); }
 
 export function uploadWorkingDocument(system: string, file: File) {
   return api<WorkingDocumentResult>(`/api/systems/${encodeURIComponent(system)}/working-document/upload?filename=${encodeURIComponent(file.name)}`, {
@@ -177,6 +182,11 @@ export async function fetchAuditJob(system: string, id: string): Promise<{ job: 
 export async function recordAuditGap(system: string, payload: Record<string, string>): Promise<{ state: string; path: string }> { return api(`/api/systems/${system}/audit/gaps`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }); }
 
 export async function fetchDraft(system: string): Promise<DraftSnapshot> { return api(`/api/systems/${system}/draft`); }
+export async function fetchImprove(system: string): Promise<ImproveSnapshot> { return api(`/api/systems/${system}/improve`); }
+export async function fetchImproveSection(system: string, section: string): Promise<ImproveDetail> { return api(`/api/systems/${system}/sections/${encodeURIComponent(section)}/improve`); }
+export async function checkImprove(system: string, section: string, proposal?: Record<string, unknown>) { return api(`/api/systems/${system}/sections/${encodeURIComponent(section)}/improve/check`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(proposal || {}) }); }
+export async function applyImprove(system: string, section: string, cli: string) { return api<{ rating?: { status: string; message?: string } }>(`/api/systems/${system}/sections/${encodeURIComponent(section)}/improve/apply`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ confirmed: true, cli }) }); }
+export async function discardImprove(system: string, section: string) { return api(`/api/systems/${system}/sections/${encodeURIComponent(section)}/improve/discard`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({}) }); }
 export async function submitJob(system: string, operation: string, target?: string, options: Record<string, string | boolean> = {}): Promise<ReviewJob> { return api(`/api/systems/${system}/jobs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operation, target: target || null, options }) }); }
 export async function fetchJobs(system: string): Promise<ReviewJob[]> { const data = await api<{ jobs: ReviewJob[] }>(`/api/systems/${system}/jobs`); return data.jobs; }
 export async function fetchJob(system: string, id: string): Promise<ReviewJob> { return api(`/api/systems/${system}/jobs/${id}`); }

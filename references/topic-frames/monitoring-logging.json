@@ -26,7 +26,13 @@
    },
    "search": [
     "HealthService",
-    "splunkd"
+    "splunkd",
+    "CrowdStrike Falcon Sensor Service",
+    "SplunkForwarder Service"
+   ],
+   "look_for": [
+    "Falcon Sensor Service",
+    "service inventory"
    ]
   },
   {

@@ -16,7 +16,10 @@ import re
 
 SENTENCE_WORDS = 60
 PHRASE_WORDS = 8
-WALL_SENTENCES = 6
+# A Story is a short account, not a transcript of every fact.  Four sentences
+# can already contain several distinct points, so require a paragraph break
+# before the model produces the six-sentence wall seen in existing answers.
+WALL_SENTENCES = 4
 FRAGMENT_PARAGRAPHS = 5
 _LABEL = re.compile(r"^(?:Where|How|What|Who|Why|When)\b[^.!?:]{0,70}\.\s+\S")
 _ID = re.compile(r"\b(?:E|L|S\d+-E)-?\d+\b")

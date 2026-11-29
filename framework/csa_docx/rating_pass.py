@@ -96,10 +96,66 @@ def summary(data: dict | None) -> dict | None:
             "improve": {b: v.get("improve", []) for b, v in latest["blocks"].items() if v.get("improve")}}
 
 
+def _result_summary(work_dir, key: str) -> dict | None:
+    """Recover a rating from the current workspace when JSON history was not migrated.
+
+    This is deliberately scoped to ``work_dir/cards/<key>.RESULT.md``.
+    """
+    result = Path(work_dir) / "cards" / f"{key}.RESULT.md"
+    if not result.is_file():
+        return None
+    text = result.read_text(encoding="utf-8", errors="replace")
+    section = text.split(HEADING, 1)[1] if HEADING in text else ""
+    match = re.search(r"Average\s+([0-9]+(?:\.[0-9]+)?)\s*\(([^)]*)\)", section)
+    if not match:
+        return None
+    blocks: dict[str, dict] = {}
+    for item in match.group(2).split(","):
+        part = re.match(r"\s*([BC]\d+)\s+([0-9]+(?:\.[0-9]+)?)\s*$", item)
+        if part:
+            blocks[part.group(1)] = {"score": float(part.group(2)), "reason": "", "improve": []}
+    if not blocks:
+        return None
+    worse_match = re.search(r"Lower than the previous run:\s*([^\.]+)\.", section)
+    worse = [x.strip() for x in worse_match.group(1).split(",")] if worse_match else []
+    at = datetime.fromtimestamp(result.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = summary({"key": key, "runs": [{"at": at, "average": float(match.group(1)), "blocks": blocks}]})
+    if out is not None:
+        out["worse"] = worse
+    return out
+
+
+def _matching_legacy_summary(work_dir, key: str) -> dict | None:
+    """Use same-application legacy history only when its sheet hash matches V2 exactly."""
+    sheet = Path(work_dir) / "cards" / f"{key}.answer.md"
+    legacy = Path(work_dir).parent / "csa-work" / "ratings" / f"{key}.json"
+    if not sheet.is_file() or not legacy.is_file():
+        return None
+    digest = hashlib.sha256(sheet.read_bytes()).hexdigest()
+    data = json.loads(legacy.read_text(encoding="utf-8"))
+    runs = [run for run in data.get("runs", []) if run.get("sheet_sha256") == digest]
+    return summary({"key": key, "runs": runs}) if runs else None
+
+
 def load_summary(work_dir, key: str) -> dict | None:
-    """summary() of the stored history; None when there is none or the file cannot be read."""
+    """Summary of current history, migrated RESULT data, or hash-safe same-app legacy history."""
     try:
-        return summary(json.loads(ratings_path(work_dir, key).read_text(encoding="utf-8")))
+        path = ratings_path(work_dir, key)
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            # A quality score belongs to the exact answer sheet it reviewed.
+            # Do not show a stale score for a newer answer when a current sheet
+            # exists; the browser should show that the new answer is unscored.
+            sheet = Path(work_dir) / "cards" / f"{key}.answer.md"
+            if sheet.is_file():
+                digest = hashlib.sha256(sheet.read_bytes()).hexdigest()
+                runs = [run for run in data.get("runs", [])
+                        if run.get("sheet_sha256") == digest]
+                if not runs:
+                    return None
+                data = {**data, "runs": runs[-RUNS_KEPT:]}
+            return summary(data)
+        return _result_summary(work_dir, key) or _matching_legacy_summary(work_dir, key)
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -128,6 +184,11 @@ def rate(work_dir, sheet, card, key: str, cwd, template: str, timeout_s: int = 6
         return {"status": "SKIPPED", "message": f"no sheet at {sheet}"}
     text = sheet.read_text(encoding="utf-8")
     ids = rated_blocks(answer_sheet.parse(text), json.loads(Path(card).read_text(encoding="utf-8")))
+    return rate_text(work_dir, text, ids, key, cwd, template, timeout_s, show)
+
+
+def rate_text(work_dir, text, ids, key, cwd, template, timeout_s=600, show=None, *, output_dir=None):
+    """Score prepared content using the shared rubric and response validation."""
     if not ids:
         return {"status": "SKIPPED", "message": "no answered block to rate"}
     error = ""
@@ -140,10 +201,11 @@ def rate(work_dir, sheet, card, key: str, cwd, template: str, timeout_s: int = 6
             return {"status": "ERROR", "message": f"{type(e).__name__}: {e}"}
         blocks, error = parse_reply(reply, ids)
         if blocks:
-            data = record(work_dir, key, blocks, sheet_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest())
+            store = output_dir if output_dir is not None else work_dir
+            data = record(store, key, blocks, sheet_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest())
             run = data["runs"][-1]
             _append_to_result(cwd / f"{key}.RESULT.md", run, summary(data))
-            return {"status": "OK", "file": str(ratings_path(work_dir, key)), "average": run["average"]}
+            return {"status": "OK", "file": str(ratings_path(store, key)), "average": run["average"]}
     return {"status": "ERROR", "message": error}
 
 

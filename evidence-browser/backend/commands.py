@@ -87,6 +87,13 @@ OPERATIONS: dict[str, Operation] = {
          "writer": "boolean", "no_writer": "boolean", "no_apply": "boolean"},
         timeout=1800, mutation_class="workspace_write", lock="section",
     ),
+    "scope_draft": Operation(
+        "scope_draft", "Draft ChangeScope batch",
+        "Queue one bounded ChangeScope item batch for structured proposal drafting.",
+        ("scope", "draft"), "required", "section",
+        {"proposal": "identifier"}, timeout=1800,
+        mutation_class="workspace_write", lock="section",
+    ),
     "build_preview": Operation(
         "build_preview", "Preview assessment build", "Generate a throwaway candidate from validated build-lane section sources.",
         ("build", "--preview"), timeout=900,
@@ -98,6 +105,16 @@ OPERATIONS: dict[str, Operation] = {
     "audit": Operation(
         "audit", "Audit assessment", "Run the framework's read-only assessment audit and preserve its report artifacts.",
         ("audit",), timeout=900,
+    ),
+    "migration_prepare": Operation(
+        "migration_prepare", "Prepare old assessment migration",
+        "Extract and validate the old assessment mapping without changing the working DOCX.",
+        ("move", "--prepare"), timeout=300, mutation_class="workspace_write", lock="none",
+    ),
+    "migration_do": Operation(
+        "migration_do", "Migrate old assessment",
+        "Move the prepared old assessment into the working DOCX as plain text.",
+        ("move", "--all"), timeout=86400, mutating=True, mutation_class="document_write", lock="docx",
     ),
     # Draft lane (before V1): index, answer, refresh, freeze.
     "ingest": Operation(
@@ -111,7 +128,7 @@ OPERATIONS: dict[str, Operation] = {
     # Evidence intake: new documents -> evidence (agent), open questions -> candidates (no model).
     "intake": Operation(
         "intake", "Turn new documents into evidence", "The evidence agent reads the new and changed files from the last ingest and records what they state in the evidence matrix and graph.",
-        ("intake",), options={"cli": "identifier"}, timeout=3600, mutation_class="workspace_write", lock="evidence",
+        ("intake",), options={"cli": "identifier"}, timeout=86400, mutation_class="workspace_write", lock="evidence",
     ),
     "gap_check": Operation(
         "gap_check", "Check open questions", "Look up every open question in the evidence matrix and the index; what is found is added as candidate rows to settle (no model).",
@@ -136,6 +153,18 @@ OPERATIONS: dict[str, Operation] = {
         ("refresh-draft",), options={"cli": "identifier"},
         timeout=14400, mutating=True, mutation_class="document_write", lock="docx", closes_word=True,
     ),
+    "improve": Operation(
+        "improve", "Improve existing answer", "Draft lane: propose a bounded repair to the answer already in the working document.",
+        ("improve",), "required", "section", {"cli": "identifier"}, timeout=14400,
+        mutation_class="workspace_write", lock="section",
+    ),
+    "import_answers": Operation(
+        "import_answers", "Import existing answers", "Reconstruct Draft and Improve state from an already-answered working DOCX.",
+        ("import-answers",), "optional", "section",
+        {"dry_run": "boolean", "resume": "boolean", "on_source_change": "identifier",
+         "force_source_change": "boolean"}, timeout=1800,
+        mutation_class="workspace_write", lock="section",
+    ),
     # CSA figures: the agent rewords one figure's purpose and caption; placing puts a saved figure in the document.
     "figure_wording": Operation(
         "figure_wording", "Reword figure caption", "The wording agent rewords one figure's purpose and caption; the framework checks it against the evidence.",
@@ -158,7 +187,28 @@ OPERATIONS: dict[str, Operation] = {
     ),
 }
 
-DRAFT_CLIS = frozenset({"claude", "codex", "evo", "qwen8b", "eagle"})
+DRAFT_CLIS = frozenset({"claude", "codex", "evo", "qwen8b", "eagle", "smart_router"})
+
+
+def _registered_project_keys(agents_dir: Path) -> set[str]:
+    """Read project keys from the live CSA registry.
+
+    The fallback keeps isolated command tests and older disposable framework
+    fixtures working when they do not include a registry yet. A live browser
+    always has PROJECTS.yaml, so newly registered applications are exposed
+    without requiring a code change or an allow-list update.
+    """
+    registry = Path(agents_dir) / "csa-context" / "PROJECTS.yaml"
+    if not registry.is_file():
+        return set(ALLOWED_PROJECTS)
+    keys: set[str] = set()
+    for line in registry.read_text(encoding="utf-8").splitlines():
+        value = line.strip()
+        if value.startswith("- key:"):
+            key = value[len("- key:"):].strip().strip("\"'")
+            if key:
+                keys.add(key)
+    return keys
 
 
 def catalogue() -> list[dict[str, Any]]:
@@ -184,7 +234,7 @@ def _validate_identifier(value: str, kind: str) -> str:
 
 
 def build_argv(agents_dir: Path, project_key: str, operation_key: str, request: CommandRequest) -> tuple[Operation, list[str]]:
-    if project_key not in ALLOWED_PROJECTS:
+    if project_key not in _registered_project_keys(agents_dir):
         raise HTTPException(403, "Project is not exposed by the CSA editing workspace")
     operation = OPERATIONS.get(operation_key)
     if operation is None:
@@ -222,13 +272,19 @@ def build_argv(agents_dir: Path, project_key: str, operation_key: str, request: 
         raise HTTPException(422, "layout must be print or screen")
     if operation.key == "figure_design" and request.options.get("mode") not in (None, "design", "build", "review"):
         raise HTTPException(422, "mode must be design, build or review")
-    if operation.key in ("answer", "refresh_draft", "figure_wording", "figure_design", "intake", "resolve_gaps"):
+    if operation.key in ("answer", "refresh_draft", "improve", "figure_wording", "figure_design", "intake", "resolve_gaps"):
         if request.options.get("cli") not in (None, *DRAFT_CLIS):
-            raise HTTPException(422, "cli must be claude, codex, evo, qwen8b or eagle")
+            raise HTTPException(422, "cli must be claude, codex, evo, qwen8b, eagle or smart_router")
     if operation.key == "freeze" and request.target != "v1":
         raise HTTPException(422, "freeze takes the target v1")
-    if operation.key not in {"author", "review", "cleanup", "build_preview", "build", "audit",
-                             "ingest", "model_build", "stale", "answer", "refresh_draft", "freeze", "intake", "gap_check", "resolve_gaps"}:
+    # Improve is launched by the Evidence Browser as a background job. It has
+    # no terminal surface to drive, so use the bounded one-turn model path.
+    # Draft Answer remains an interactive operation and is intentionally
+    # unchanged.
+    if operation.key == "improve":
+        argv.append("--headless")
+    if operation.key not in {"author", "review", "cleanup", "build_preview", "build", "audit", "migration_prepare", "migration_do",
+                             "ingest", "model_build", "stale", "answer", "refresh_draft", "improve", "freeze", "intake", "gap_check", "resolve_gaps"}:
         argv.append("--json")
     return operation, argv
 

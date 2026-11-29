@@ -45,18 +45,18 @@ def test_every_part_of_the_template_is_classified_by_structure():
     spec = doc_spec.read(_template())
     by_num = {n["number"]: n for n in spec["nodes"]}
     domains = [n for n in spec["nodes"] if n["kind"] == "requirement-block"]
-    assert len([n for n in spec["nodes"] if n["level"] == 1]) == 8
+    assert len([n for n in spec["nodes"] if n["level"] == 1]) == 7
     assert len(domains) == 17
     assert all(n["key_from"] in ("requirement family", "stamp") for n in domains)
     assert by_num["3.4"]["key"] == "TIME"
     kinds = lambda num: [p["kind"] for p in by_num[num]["parts"]]  # noqa: E731
     assert kinds("3.4") == ["requirement", "observation", "note", "narrative"]
     assert "register" in kinds("3.1") and "register" in kinds("3.2")
-    for num in ("5.1", "5.2", "5.4", "5.5", "8"):
+    for num in ("4.1", "4.2", "4.4", "4.5"):
         assert "register" in kinds(num), num
     assert by_num["2.1"]["kind"] == "narrative" and kinds("2.1").count("narrative") == 3
-    assert by_num["5.3"]["kind"] == "findings" and by_num["5.6"]["kind"] == "findings"
-    assert by_num["6"]["kind"] == "reference" and by_num["7"]["kind"] == "reference"
+    assert by_num["4.3"]["kind"] == "findings" and by_num["4.6"]["kind"] == "findings"
+    assert by_num["6"]["kind"] == "reference" and by_num["7"]["kind"] == "register"
     assert spec["ratings"] == ["Met", "Partially Met", "Not Met", "Not Applicable"]
     assert doc_spec.lint(spec) == []
 

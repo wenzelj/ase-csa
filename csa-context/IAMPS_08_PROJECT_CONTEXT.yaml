@@ -17,8 +17,7 @@ project:
   scope_out: []
   authoritative_sources:
     # Confirmed by the project owner for IAMPS. Path relative to this project's root ("08 IAMPS"):
-    # the discovery data is read in place from the original IAMPS project.
-    - path: "../06 IAMPS/01 Current State AS Built/IAMPS Discovery Data"
+    - path: "Discovery Data"
       role: "evidence data"
       confirmed_by: "project owner instruction, 2026-09-20"
   terminology: {}

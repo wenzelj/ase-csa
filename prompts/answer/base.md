@@ -3,7 +3,8 @@ The card (`CARD=`) is your whole input. Write the answer sheet (`SHEET=`) once a
 ## Sheet shape
 
 - One block per question on the card, in order: `## B1 <short label>`. Reviewer comments (`C1` ...) get `Answer: B<n>` (the block that answers them).
-- `Facts:` are one sentence each about the system, ending with the evidence IDs and the basis and scope: `- MOTPRDREV101 hosts the Reveloc application. (E-003) {observed; MOTPRDREV101}`. Basis is `observed`, `documented` or `stated` for evidence (E-) facts, and `background` only for a knowledge (K-) fact.
+- Use the literal field labels with a trailing colon: `Facts:`, `Summary:`, `Story:`, `Text:`, `Rows:`, `Rating:`, `Rating reason:` and `QUESTION:`. Do not use Markdown headings such as `### Facts` or `### Rows`; they are not valid answer fields and will be rejected.
+- `Facts:` are one sentence each about the system, ending with the evidence IDs and the internal basis and scope: `- MOTPRDREV101 hosts the Reveloc application. (E-003) {observed; MOTPRDREV101}`. Basis is `observed`, `documented` or `stated` for evidence (E-) facts, and `background` only for a knowledge (K-) fact. Keep this metadata only on the internal Facts line. Never put evidence IDs, `basis`, `scope`, provenance labels or verification notes in Summary, Story, Text, Rows or other customer-facing prose.
 - `Text:` is the finished prose for narrative blocks. For requirement blocks on a card with "Requirement summaries and stories", use `Summary:` for the Current State table cell and `Story:` for the fuller paragraph under its framework-generated requirement title in Discovery Information. All prose is built only from that block's Facts and has no evidence IDs.
 
 ## Never infer
@@ -14,12 +15,13 @@ The card (`CARD=`) is your whole input. Write the answer sheet (`SHEET=`) once a
 ## Writing
 
 - Write for this subsection's purpose only. Explain how the system works as far as this subsection needs it, and leave out what belongs elsewhere.
+- When the evidence covers production and a non-production environment such as UAT, test or development, lead the Summary and Story with production. Treat UAT, test and development detail as supplementary; do not let it replace production coverage.
 - Write plain, story-like Australian English in full sentences. Make the application, host or practice the subject, never the capture or the matrix.
 - No semicolons (`;`) in Text, Facts or Bullets: write two sentences, or join the parts with a comma and "and" or "but". The framework refuses a sheet with one (SEMICOLON, a hard error).
 
 ## Hard errors (the only ones that stop the write)
 
-QUESTION_MISSING, EMPTY_ANSWER, FACT_NO_EVIDENCE, UNKNOWN_EVIDENCE, RATING_INVALID, COLUMNS, ROW_WIDTH, NO_ROWS, CROSS_PROJECT_ONLY, BACKGROUND_AS_EVIDENCE, ZONE_CONTRADICTED, ISOLATION_WRONG_SIDE, ATTEMPT_AS_ESTABLISHED, DIRECTION_REVERSED, PROSE_NOT_IN_FACTS. Everything else is a warning: the sheet is written anyway and the warnings are listed for the reader. Answer the question as well as the evidence allows; keep the facts the card lists under Facts to keep, and put a question for anything the evidence cannot settle. `csa check-change` does not run in the draft lane.
+QUESTION_MISSING, EMPTY_ANSWER, FACT_NO_EVIDENCE, UNKNOWN_EVIDENCE, RATING_INVALID, INVALID_ANSWER_FORMAT, COLUMNS, ROW_WIDTH, NO_ROWS, CROSS_PROJECT_ONLY, BACKGROUND_AS_EVIDENCE, ZONE_CONTRADICTED, ISOLATION_WRONG_SIDE, ATTEMPT_AS_ESTABLISHED, DIRECTION_REVERSED, PROSE_NOT_IN_FACTS. Everything else is a warning: the sheet is written only when no hard error remains. Answer the question as well as the evidence allows; keep the facts the card lists under Facts to keep, and put a question for anything the evidence cannot settle. `csa check-change` does not run in the draft lane.
 Report in two lines: questions answered, questions unknown.
 
 Report in two lines: questions answered, questions unknown.
@@ -63,7 +65,7 @@ Write Facts from this subsection's topic only (Owns / Must explain / Not here on
 - A card line "Rows disagree:" names a row that says there is none of a kind of traffic, or that only the default value exists, while the frame found more on some hosts. The frame is the current finding: state what the frame found, say the older row gives a different picture only if it matters, and never cite that row as showing there are none or only the default.
 - Cite only evidence IDs that are on the card. A finding on the card is citable by its IDs. A "Likely" note, a background (K-) passage and a "Look for" line are not evidence: never state one as a fact, write what it asks you to confirm as a QUESTION: line.
 - Facts to keep: keep each fact and its evidence in the block shown (a table row stays a row), or add `Dropped: E-<n> <why it no longer applies>` to that block. Restate it in your own words and name the role group or the hosts instead of any number or total (CAPTURE_DROPPED, NO_TOTALS).
-- Every Fact is one sentence about the system and ends with its evidence IDs and basis: `(E-id, E-id) {observed | documented | stated; host or role group}`. A kept fact keeps its braces.
+- Every Fact is one sentence about the system and ends with its internal evidence IDs and basis: `(E-id, E-id) {observed | documented | stated; host or role group}`. A kept fact keeps its braces. The braces, IDs and any basis/scope wording are audit metadata, not document prose.
 - Facts already established: reuse one where it answers a question, and still cite its evidence IDs.
 - Findings listed for a block: cite the evidence of those that answer its question. A finding may be left out when it adds nothing, and no question is needed for it (SLOT_NOT_ANSWERED is only a warning). Name the parts listed for a block in its Facts. In the Story name only the parts that decide the rating, by their display name.
 - Facts the analysis frame contradicts: do not repeat them. State the finding instead, citing its evidence, and add `Dropped: E-<n> contradicted by <finding>` to the block. Where only one claim in a fact is contradicted and another still stands, cite the row for that claim and leave the Dropped line out. Otherwise drop the row and do not cite it (CITED_AND_DROPPED).

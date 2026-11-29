@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,8 @@ WORKING_PREFERENCES = {
     "preserve_existing_document_structure": True,
     "do_not_design_future_state_unless_requested": True,
 }
+SOURCE_PATTERN_MAX = 120
+_DISCOVERY_FAMILY = re.compile(r"^([A-Za-z][A-Za-z0-9-]*(?:_[A-Za-z][A-Za-z0-9-]*)?)_discovery(?:_|$)", re.I)
 
 
 def _text(value: Any) -> str:
@@ -69,6 +72,50 @@ def _is_inside(path: Path, root: Path) -> bool:
 
 def _field(errors: list[dict[str, Any]], field: str, code: str, message: str) -> None:
     errors.append({"field": field, "code": code, "message": message})
+
+
+def _source_patterns(value: Any, errors: list[dict[str, Any]]) -> list[str]:
+    """Parse safe basename/glob exclusions for a mixed Discovery folder."""
+    raw = _text(value)
+    if not raw:
+        return []
+    patterns = [part.strip() for part in raw.split(";") if part.strip()]
+    if len(patterns) > SOURCE_PATTERN_MAX:
+        _field(errors, "source_exclude_patterns", "TOO_MANY_PATTERNS",
+               f"At most {SOURCE_PATTERN_MAX} source exclusion patterns may be supplied.")
+        return patterns[:SOURCE_PATTERN_MAX]
+    for pattern in patterns:
+        if "/" in pattern or "\\" in pattern or ".." in pattern:
+            _field(errors, "source_exclude_patterns", "BAD_PATTERN",
+                   f"Source exclusion {pattern!r} must be a basename/glob without path separators.")
+        elif len(pattern) > 255:
+            _field(errors, "source_exclude_patterns", "BAD_PATTERN",
+                   f"Source exclusion {pattern!r} is too long.")
+    return patterns
+
+
+def _discovery_families(paths: Any, discovery_name: str = DISCOVERY_DEFAULT) -> list[str]:
+    """Find named capture families in the uploaded Discovery manifest."""
+    if not isinstance(paths, list):
+        return []
+    found: set[str] = set()
+    for raw in paths:
+        path = _text(raw).replace("\\", "/")
+        parts = path.split("/")
+        if parts and parts[0].lower() == Path(discovery_name).name.lower():
+            parts = parts[1:]
+        if not parts:
+            continue
+        match = _DISCOVERY_FAMILY.match(parts[0])
+        if match:
+            found.add(match.group(1))
+    return sorted(found, key=str.casefold)
+
+
+def _belongs_to_application(family: str, application: str, key: str, label: str) -> bool:
+    haystack = re.sub(r"[^a-z0-9]+", " ", f"{application} {key} {label}".lower())
+    family_words = re.findall(r"[a-z0-9]+", family.lower())
+    return bool(family_words) and any(word in haystack for word in family_words if len(word) >= 3)
 
 
 def _default_context_fields() -> dict[str, Any]:
@@ -245,6 +292,16 @@ def preview_project_setup(payload: dict[str, Any], *, agents_dir: Path, base_dir
     working_docx = project_path("working_docx", payload.get("working_docx"))
     build_output_docx = project_path("build_output_docx", payload.get("build_output_docx"))
     index_extra_sources = project_path("index_extra_sources", payload.get("index_extra_sources"), allow_existing=True)
+    source_exclude_patterns = _source_patterns(payload.get("source_exclude_patterns"), errors)
+    discovery_families = _discovery_families(payload.get("discovery_paths"), _text(payload.get("discovery")) or DISCOVERY_DEFAULT)
+    app_name = _text(payload.get("application")) or label or key
+    foreign_families = [family for family in discovery_families
+                        if not _belongs_to_application(family, app_name, key, label)]
+    if foreign_families and not source_exclude_patterns:
+        _field(errors, "source_exclude_patterns", "MIXED_DISCOVERY_SCOPE",
+               "Discovery contains named capture families that do not match the new application "
+               f"({', '.join(foreign_families)}). Add basename/glob exclusions, or separate the captures "
+               "before creating the application.")
     if lane == "build":
         if template_path is None:
             _field(errors, "template_docx", "TEMPLATE_REQUIRED", "A build-lane template is required.")
@@ -285,7 +342,9 @@ def preview_project_setup(payload: dict[str, Any], *, agents_dir: Path, base_dir
         "label": label,
         "project_root": str(root),
         "project_context": str(agents_dir / "csa-context" / f"{key.upper().replace('-', '_')}_PROJECT_CONTEXT.yaml"),
-        "work_dir": str(root / "csa-work"),
+        "work_dir": str(root / "csa-work-v2"),
+        "answer_route": "v2-native",
+        "v2_writer": "simple",
         "default_source_set": str(discovery_path),
     }
     if estate:
@@ -306,6 +365,8 @@ def preview_project_setup(payload: dict[str, Any], *, agents_dir: Path, base_dir
         registry["build_output_docx"] = str(build_output_docx)
     if index_extra_sources is not None:
         registry["index_extra_sources"] = str(index_extra_sources)
+    if source_exclude_patterns:
+        registry["source_exclude_patterns"] = ";".join(source_exclude_patterns)
     registry["knowledge_dir"] = str(knowledge_path.relative_to(root)) if _is_inside(knowledge_path, root) else ""
 
     return {
@@ -316,7 +377,7 @@ def preview_project_setup(payload: dict[str, Any], *, agents_dir: Path, base_dir
                 "project_root": str(root),
                 "discovery": str(discovery_path),
                 "knowledge": str(knowledge_path),
-                "work_dir": str(root / "csa-work"),
+                "work_dir": str(root / "csa-work-v2"),
             },
             "registry": registry,
             "project_context": context,
@@ -334,17 +395,28 @@ def preview_project_setup(payload: dict[str, Any], *, agents_dir: Path, base_dir
 
 #: Fixed registry key order for the always-present fields (key and label first).
 _ALWAYS_KEY_ORDER = ("key", "label", "project_root", "project_context",
-                     "work_dir", "default_source_set")
+                     "work_dir", "answer_route", "v2_writer", "default_source_set")
 
 #: Optional registry fields, in the order they are written (only when selected).
 _OPTIONAL_KEY_ORDER = ("estate", "sites", "spec_mode", "stage", "assessment_lane", "template_docx",
                        "build_output_docx", "legacy_docx", "working_docx", "index_extra_sources",
-                       "knowledge_dir")
+                       "source_exclude_patterns", "knowledge_dir")
 
 #: Top-level folders the commit creates when the upload did not include them.
-#: ``csa-work`` is always (re)created empty by the commit; the knowledge folder
+#: ``csa-work-v2`` is always (re)created and initialised by the commit; the knowledge folder
 #: name is the project's (``00 Knowlege`` for new projects).
-_FRAMEWORK_DIRS = ("csa-work", "Discovery")
+_FRAMEWORK_DIRS = ("csa-work-v2", "Discovery")
+
+
+def _initialise_v2_store(root: Path) -> None:
+    """Create the V2 repository for a newly registered application."""
+    framework = Path(__file__).resolve().parents[2] / "framework"
+    if str(framework) not in sys.path:
+        sys.path.insert(0, str(framework))
+    from csa_docx.v2repo import Repo
+
+    repo = Repo(root / "csa-work-v2")
+    repo.close()
 
 
 class _CommitLock:
@@ -529,7 +601,7 @@ def commit_project_setup(
 
     Revalidates the staged manifest and the configuration, moves the staged
     top-level folder under ``base_dir`` (the CurrentStateAssessments root),
-    creates ``csa-work`` and the ``Discovery`` and knowledge folders when absent
+    creates and initialises ``csa-work-v2`` plus the ``Discovery`` and knowledge folders when absent
     (the upload content itself is not changed), writes the project-context file
     from the template fields, writes optional knowledge ``sources.json``
     metadata, and appends the project's entry -- with ``knowledge_dir`` and the
@@ -702,7 +774,8 @@ def commit_project_setup(
         moved_root = True
 
         # 2. framework folders, created when the upload did not include them
-        ensure_directory(root / "csa-work")
+        ensure_directory(root / "csa-work-v2")
+        _initialise_v2_store(root)
         # Discovery and knowledge were supplied in the uploaded tree and are left intact.
 
         # 3. project-context file from the template fields
@@ -759,8 +832,11 @@ def commit_project_setup(
             try:
                 if created_sources:
                     (knowledge_dir / "sources.json").unlink(missing_ok=True)
+                # The V2 repository contains SQLite and backup files, so remove
+                # the commit-created framework tree recursively, then restore
+                # the untouched uploaded tree.
                 for directory in sorted(set(created_dirs), key=lambda path: len(path.parts), reverse=True):
-                    directory.rmdir()
+                    _remove_tree(directory)
                 os.replace(root, session_dir)
                 restored = True
             except OSError:

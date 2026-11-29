@@ -72,3 +72,21 @@ def test_questions_are_coloured_red_once(tmp_path):
 def test_who_could_confirm_tail_is_not_part_of_the_question():
     assert A.as_question("Which zone does 10.60.252.48 sit in, which the OT network owner could confirm?") == \
         "Which zone does 10.60.252.48 sit in?"
+
+
+def test_markdown_field_headings_are_rejected_before_rendering():
+    card = {"questions": [{"id": "B1", "kind": "narrative", "part": 0}], "evidence": {}}
+    result = A.validate(A.parse("## B1\n### Facts\n- a fact (E-1) {observed}\n"), card, draft=True)
+    assert "INVALID_ANSWER_FORMAT" in {f["code"] for f in result["findings"]}
+
+
+def test_register_without_a_table_header_fails_with_a_controlled_error():
+    card = {"questions": [{"id": "B4", "kind": "register", "part": 0,
+                           "document_columns": ["Host", "Role"]}], "evidence": {}}
+    node = {"title": "Inventory", "hid": "H3.1", "parts": [{"table": "T1", "rows": 0}]}
+    try:
+        A.render_records(A.parse("## B4\nFacts:\n- host (E-1) {observed}\n"), card, node, "3", 1)
+    except ValueError as exc:
+        assert "no parsed table header" in str(exc)
+    else:
+        raise AssertionError("a register without Rows: must not reach the renderer")

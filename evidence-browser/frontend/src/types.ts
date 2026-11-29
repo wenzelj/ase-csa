@@ -155,7 +155,23 @@ export type DraftSection = { number: string; key: string; title: string; kind: s
 export type DraftSnapshot = {
   project_key: string; stage: string; stale_checked_at?: string | null; counts: Record<string, number>; sections: DraftSection[];
   changes: { rows: { day: string; time: string; subsection: string; change: string; open: string }[]; file?: string | null };
-  open_questions: { groups: { title: string; items: string[] }[]; total: number; file?: string | null }; spec_error?: string | null;
+  open_questions: { groups: { title: string; items: string[] }[]; total: number; file?: string | null }; import_available?: boolean; spec_error?: string | null;
+};
+
+export type ImproveState = { state: string; reason?: string; proposal_available?: boolean; context_available?: boolean; document_hash?: string | null; answer_run_id?: string | null; provenance?: string };
+export type ImproveSection = DraftSection & { eligible: boolean; improve: ImproveState };
+export type ImproveSnapshot = { project_key: string; stage: string; generated_at: string; sections: ImproveSection[]; eligible_count: number; proposal_count: number };
+export type ImproveDetail = {
+  status: string; section: string; row?: ImproveSection;
+  current?: { heading?: string; text?: string; blocks?: { kind?: string; text?: string; rows?: string[][]; level?: number }[]; rating?: DraftRating | null; document_hash?: string; provenance?: string };
+  findings?: string[]; open_questions?: string[];
+  reader_review?: string; rating_summary?: DraftRating | null;
+  rating_findings?: { id: string; block?: string; reason: string; improve?: string[] }[];
+  improvement_findings?: { id: string; source?: string; block?: string; reason?: string; improve?: string[] }[];
+  gap_searches?: { question?: string; verdict?: string; answer_evidence_ids?: string[]; related_evidence_ids?: string[]; lead_ids?: string[]; searched?: string; error?: string }[];
+  evidence?: { supporting_ids: string[]; new: Record<string, unknown>[]; related: Record<string, unknown>[] };
+  proposal?: Record<string, unknown> | null; latest_run?: Record<string, unknown> | null;
+  message?: string;
 };
 
 // Evidence intake page (GET /api/systems/{key}/intake)

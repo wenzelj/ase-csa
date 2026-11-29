@@ -34,7 +34,7 @@ import threading
 import tempfile
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]           # .../.agents
@@ -433,6 +433,11 @@ def agent_working_dir(p: dict, r: dict) -> Path:
         cards = local_path(str(p.get("work_dir") or "")) / "cards"
         cards.mkdir(parents=True, exist_ok=True)
         return cards
+    # `csa move` is the compatibility migration lane.  Its section files and
+    # records are deliberately under the project-root csa-work tree even when
+    # the selected project store is csa-work-v2.
+    if r.get("verb") == "write" and str(r.get("mode", "")).lower() == "move":
+        return _move_work(p)
     return ROOT
 
 
@@ -480,13 +485,67 @@ def turn_ended_with_work(marker: Path | None, start_mark: tuple, now_mark: tuple
     return False
 
 
-def by_block_run(headless: bool, interactive_template: str, env=None) -> bool:
-    """May this run answer one block per model call (cli.yaml answer_by_block)? Yes when each call exits by itself:
-    a headless run, or an interactive window that csa closes at the end of its turn (turn_end_args: the Evidence
-    Browser's Codex window). An interactive window that stays open would have to be closed by hand after every block."""
+def browser_turn_ready(marker: Path | None, start_mark: tuple, now_mark: tuple) -> bool:
+    """True only when a browser turn ended *and* produced new answer work."""
+    return bool(marker is not None and marker.is_file() and now_mark != start_mark)
+
+
+def browser_work_close_ready(mode: str, env, start_mark: tuple, now_mark: tuple,
+                             last_work: float, now: float, quiet_s: float = 5.0) -> bool:
+    """Fallback for an Evidence Browser Codex turn when its notify marker is missed."""
+    return (mode == "interactive" and (env or {}).get("CSA_CLOSE_ON_TURN_END") == "1"
+            and now_mark != start_mark and now - last_work >= quiet_s)
+
+
+def answer_output_path(args: list[str], cwd: Path) -> Path | None:
+    """Return the answer artifact this model pass is expected to write.
+
+    The answer contract already gives every pass a SHEET= path.  Using that
+    contract makes lifecycle handling independent of the model CLI, provider,
+    terminal type, or any provider-specific turn callback.
+    """
+    for item in args:
+        key, sep, value = str(item).partition("=")
+        if sep and key.strip().upper() in {"SHEET", "ANSWER"} and value.strip():
+            path = Path(value.strip())
+            return path if path.is_absolute() else cwd / path
+    return None
+
+
+def answer_output_ready(path: Path | None, start: tuple[int, int] | None,
+                        now: float, changed_at: float | None, quiet_s: float = 3.0) -> bool:
+    """True when a newly written answer artifact has been quiet long enough.
+
+    A stable artifact is only a handoff signal.  The caller still runs the
+    deterministic answer validator and block merge before releasing the next
+    step, so an invalid or incomplete file cannot advance the run.
+    """
+    if path is None or start is None or changed_at is None:
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    current = (st.st_size, st.st_mtime_ns)
+    return current != start and now - changed_at >= quiet_s
+
+
+def by_block_run(headless: bool, interactive_template: str, env=None, framework_owned: bool = False) -> bool:
+    """May this run answer one block per model call (cli.yaml answer_by_block)?
+
+    V2 interactive calls use the framework-owned output handshake. Legacy keeps
+    the older finite-call/turn-hook decision so its behaviour is unchanged.
+    """
     if headless:
         return True
-    return bool(turn_end_args(shlex.split(interactive_template or ""), "interactive", Path("turn.json"), env))
+    # Interactive V2 answer passes are supervised by the framework-owned output
+    # handshake in _launch.  Legacy keeps its existing turn-hook behaviour.
+    if framework_owned:
+        return bool(shlex.split(interactive_template or ""))
+    argv = shlex.split(interactive_template or "")
+    if "exec" in argv and "{last}" in argv:
+        return True
+    return bool(turn_end_args(argv, "interactive", Path("turn.json"), env))
 
 
 def by_block_workers(configured: int, headless: bool) -> int:
@@ -553,6 +612,15 @@ def model_file_path(p: dict, r: dict, value: str | Path) -> str:
     return "." if relative == Path(".") else relative.as_posix()
 
 
+def _read_text(path: Path | None) -> str:
+    if not path:
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
 _ANSWER_PATH_INPUTS = frozenset({"CARD", "SHEET", "ANSWER", "ERRORS"})
 
 
@@ -564,6 +632,18 @@ def answer_launch_args(p: dict, r: dict, number: str, card: Path, sheet: Path,
         key, sep, value = item.partition("=")
         if sep and key.strip().upper() in _ANSWER_PATH_INPUTS:
             args.append(f"{key}={model_file_path(p, r, value)}")
+        elif a.key == "build":
+            from csa_docx.change_scope.contract import ScopeProposal, LifecycleState
+            from csa_docx.change_scope.writer import build_scope_docx
+            if not a.confirm:
+                print(json.dumps({"status": "BLOCKED", "message": "build requires --confirm"}, indent=2)); return 2
+            proposal_path = Path(p["work_dir"]) / "scope-proposals" / str(a.proposal) / "proposal.json"
+            if not proposal_path.is_file(): result = {"status": "NOT_FOUND", "proposal": a.proposal}
+            else:
+                proposal = ScopeProposal.from_dict(json.loads(proposal_path.read_text()))
+                proposal.state = LifecycleState.READY_TO_BUILD
+                output = Path(a.output) if a.output else Path(p["project_root"]) / "03 Scope Proposal/01 Final Version" / f"NetSeg_Change_Scope_{p.get('application', p['key'])}_{proposal.environment}_v0.1.docx"
+                result = {"status": "BUILT", "output": str(build_scope_docx(proposal, proposal.template_hash and (ROOT / "CSA Template/NetSeg Change Scope Options - TEMPLATE - v0.1.docx"), output))}
         else:
             args.append(item)
     return args
@@ -572,6 +652,22 @@ def answer_launch_args(p: dict, r: dict, number: str, card: Path, sheet: Path,
 # ---------------------------------------------------------------- config
 def settings() -> dict:
     return parse_flat_map(CLI_FILE)
+
+
+def resolve_model_template(template: str) -> str:
+    """Make a configured model command usable from a browser service's reduced PATH."""
+    parts = shlex.split(str(template or ""))
+    if not parts:
+        return ""
+    if shutil.which(parts[0]):
+        return str(template)
+    name = Path(parts[0]).name
+    candidates = [Path.home() / ".local" / "bin" / name, Path("/opt/homebrew/bin") / name]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            parts[0] = str(candidate)
+            return shlex.join(parts)
+    return str(template)
 
 
 def framework_python() -> str:
@@ -1176,13 +1272,17 @@ def _evidence_matrix_path(p: dict):
         return
     sys.path.insert(0, str(FRAMEWORK))
     from csa_docx import v2_access
+    db = v2_access.active_db()
+    gaps = v2_access.missing_tables(db)
+    if gaps:
+        die("missing V2 table(s) " + ", ".join(gaps) + "; no fallback to csa-work/ files")
     fields = ["evidence_id", "csa_area", "question", "claim", "status", "source_title", "source_version",
               "section", "page_or_location", "evidence_excerpt", "inference_reason", "confidence", "gap_or_action", "review_state"]
     with tempfile.TemporaryDirectory(prefix="csa-v2-evidence-") as folder:
         path = Path(folder) / "evidence-matrix.csv"
         with path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader()
-            writer.writerows({**{key: "" for key in fields}, **row} for row in v2_access.evidence_rows(work / "csa.sqlite"))
+            writer.writerows({**{key: "" for key in fields}, **row} for row in v2_access.evidence_rows(db))
         yield path
 
 
@@ -1286,7 +1386,14 @@ def cmd_check_section(a):
     p = project(a.project); banner(p)
     cf = Path(a.file)
     if not cf.is_absolute():
-        cf = local_path(p["work_dir"]) / "sections" / a.file
+        # Move-mode writers are given the compatibility csa-work directory,
+        # even for projects whose selected store is csa-work-v2.  Accept the
+        # path they return instead of resolving it back into the V2 store.
+        cwd_candidate = ROOT / cf
+        move_candidate = _move_work(p) / "sections" / a.file
+        v2_candidate = local_path(p["work_dir"]) / "sections" / a.file
+        cf = (cwd_candidate if cwd_candidate.is_file() else
+              move_candidate if move_candidate.is_file() else v2_candidate)
     if not cf.is_file():
         die(f"no section file {a.file!r} under <work_dir>/sections/ (or pass a full path).")
     rc = run_check_section(p, cf, a)
@@ -1704,8 +1811,12 @@ def cmd_ev(a):
     if local_path(p["work_dir"]).name == "csa-work-v2":
         sys.path.insert(0, str(FRAMEWORK))
         from csa_docx import v2_access
+        route = v2_route(p, "ev")
+        if route.get("status") == "BLOCKED":
+            die(route.get("message", "the V2 store cannot be read"))
         result = v2_access.matrix_command(v2_access.active_db(local_path(p["project_root"])), a.rest,
                                           local_path(p["project_root"]))
+        result.setdefault("route", route["route"])
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result.get("status") == "OK" else 2
     return run_script("ev", ["--workspace", _ws(p), *a.rest])
@@ -1724,6 +1835,9 @@ def cmd_index(a):
     if local_path(p["work_dir"]).name == "csa-work-v2":
         sys.path.insert(0, str(FRAMEWORK))
         from csa_docx import v2_access
+        route = v2_route(p, "index")
+        if route.get("status") == "BLOCKED":
+            die(route.get("message", "the V2 store cannot be read"))
         db = v2_access.active_db(local_path(p["project_root"]))
         rest = a.rest
         if rest == ["status"]:
@@ -1742,6 +1856,7 @@ def cmd_index(a):
         else:
             result = {"status": "ERROR", "code": "V2_COMMAND_UNAVAILABLE",
                       "message": "this index command has no v2 implementation; old csa-work was not used"}
+        result.setdefault("route", route["route"])
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result.get("status") == "OK" else 2
     return run_script("index", ["--project", p["key"], *a.rest])
@@ -1758,9 +1873,10 @@ def cmd_browse(a):
         die(f"evidence workspace frontend is not built; run `npm install && npm run build` in {app_dir / 'frontend'}")
     aliases = {"iamps-08": "iamps", "iamps": "iamps", "utcdtc": "utcdtc",
                "tetra-reveloc": "tetra", "tetra": "tetra"}
-    selected = aliases.get(p["key"])
-    if not selected:
-        die(f"project {p['key']!r} is not exposed in the evidence workspace")
+    # Keep stable display aliases for the original applications, but pass every
+    # registered project key through directly. New Application registration
+    # should make a project browserable without a code change here.
+    selected = aliases.get(p["key"], p["key"])
     command = [sys.executable, "-m", "backend.server",
                "--project", selected, "--port", str(a.port), "--agents-dir", str(AGENTS_DIR)]
     if a.no_open:
@@ -1867,41 +1983,17 @@ def cmd_graph(a):
     p = project(a.project); banner(p)
     if local_path(p["work_dir"]).name == "csa-work-v2":
         db = local_path(p["work_dir"]) / "csa.sqlite"
-        action = a.rest[0] if a.rest else "stats"
+        # Every V2 graph action reads csa.sqlite through the repository (csa_docx.v2repo.scope.graph_command):
+        # stats | list | get ID | verify | review ID STATE, with --view owned|application|global and
+        # --application-key KEY on the read actions. Anything else returns a documented V2 error
+        # (scope.V2_GRAPH_ERRORS); graph/nodes.csv and graph/edges.csv are never read for a V2 project.
         sys.path.insert(0, str(FRAMEWORK))
         from csa_docx.v2repo import Repo
         import csa_docx.v2repo.graph  # noqa: F401
+        from csa_docx.v2repo import scope as v2_scope
         repo = Repo(db)
         try:
-            graph = repo.graph
-            if action == "stats":
-                nodes, edges = graph.nodes(), graph.edges()
-                counts = lambda rows, key: dict(sorted({k: sum(1 for row in rows if (row.get(key) or "") == k)
-                                                         for k in {row.get(key) or "" for row in rows}}.items()))
-                result = {"status": "OK", "project": p["key"], "nodes": len(nodes), "edges": len(edges),
-                          "nodes_by_type": counts(nodes, "kind"), "edges_by_relationship_type": counts(edges, "kind"),
-                          "source": "csa.sqlite graph_node, graph_edge"}
-            elif action == "list":
-                nodes, edges = graph.nodes(), graph.edges()
-                result = {"status": "OK", "project": p["key"], "node_count": len(nodes), "edge_count": len(edges),
-                          "nodes": nodes, "edges": edges, "source": "csa.sqlite graph_node, graph_edge"}
-            elif action == "get":
-                subject = a.rest[1] if len(a.rest) > 1 else ""
-                row = graph.get(subject)
-                result = {"status": "OK", "subject": row, "source": "csa.sqlite graph_node, graph_edge"} if row else {
-                    "status": "ERROR", "code": "V2_GRAPH_NOT_FOUND", "message": f"graph subject not found: {subject}"}
-            elif action == "verify":
-                result = {**graph.verify(), "source": "csa.sqlite graph_node, graph_edge, evidence"}
-            elif action == "review":
-                subject = a.rest[1] if len(a.rest) > 1 else ""
-                state = a.rest[2] if len(a.rest) > 2 else ""
-                with repo.tx():
-                    result = graph.review(subject, state, actor="csa graph review", note=" ".join(a.rest[3:]))
-            else:
-                result = {"status": "ERROR", "code": "V2_GRAPH_COMMAND_UNAVAILABLE",
-                          "message": f"graph action '{action}' has no V2 implementation; old graph files were not used"}
-        except (KeyError, ValueError) as exc:
-            result = {"status": "ERROR", "code": "V2_GRAPH_REVIEW_ERROR", "message": str(exc)}
+            result = v2_scope.graph_command(repo, a.rest, project_key=p["key"])
         finally:
             repo.close()
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -1994,7 +2086,45 @@ def scope_entry(key: str) -> str | None:
 
 
 def cmd_scope(a):
-    """Print one domain's entry from the section scope map. No project needed."""
+    """Print one domain's entry, or run a ChangeScope operation when requested."""
+    if a.key in {"status", "prepare", "validate", "build", "preview", "export"} and getattr(a, "project", None):
+        if str(FRAMEWORK) not in sys.path:
+            sys.path.insert(0, str(FRAMEWORK))
+        p = project(a.project)
+        if a.key == "status":
+            root = Path(p["work_dir"]) / "scope-proposals"
+            result = {"project_key": p["key"], "proposals": [str(x.parent) for x in root.glob("*/proposal.json")] if root.is_dir() else []}
+        elif a.key == "prepare":
+            from csa_docx.change_scope.prepare import prepare_scope
+            facts = json.loads(Path(a.facts).read_text()) if getattr(a, "facts", None) else {}
+            proposal, result = prepare_scope(project=p, environment=a.environment, template_path=a.template or (ROOT / "CSA Template" / "NetSeg Change Scope Options - TEMPLATE - v0.1.docx"), source_document=a.source, facts=facts)
+            if proposal is not None:
+                proposal_dir = Path(p["work_dir"]) / "scope-proposals" / f"{p['key']}-{a.environment.lower()}"
+                proposal_dir.mkdir(parents=True, exist_ok=True)
+                (proposal_dir / "proposal.json").write_text(json.dumps(proposal.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        elif a.key == "build":
+            from csa_docx.change_scope.contract import LifecycleState, ScopeProposal
+            from csa_docx.change_scope.writer import build_scope_docx
+            proposal_path = Path(p["work_dir"]) / "scope-proposals" / str(a.proposal) / "proposal.json"
+            if not proposal_path.is_file():
+                result = {"status": "NOT_FOUND", "proposal": a.proposal}
+            elif not a.confirm:
+                result = {"status": "CONFIRM_REQUIRED", "message": "pass --confirm to build the DOCX"}
+            else:
+                proposal = ScopeProposal.from_dict(json.loads(proposal_path.read_text(encoding="utf-8")))
+                proposal.state = LifecycleState.READY_TO_BUILD
+                template = Path(a.template or (ROOT / "CSA Template" / "NetSeg Change Scope Options - TEMPLATE - v0.1.docx"))
+                output = Path(a.output) if a.output else (Path(p["project_root"]) / "03 Scope Proposal" / "01 Final Version" / f"NetSeg_Change_Scope_{proposal.system_name.replace(' ', '')}_{proposal.environment}_v0.1.docx")
+                built = build_scope_docx(proposal, template, output, confirm_overwrite=bool(getattr(a, "overwrite", False)))
+                proposal_path.write_text(json.dumps(proposal.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                result = {"status": "BUILT", "proposal": str(proposal_path), "output": str(built), "output_hash": proposal.output_hash}
+        else:
+            from csa_docx.change_scope import validate_proposal
+            proposal_path = Path(p["work_dir"]) / "scope-proposals" / str(a.proposal) / "proposal.json"
+            if not proposal_path.is_file(): result = {"status": "NOT_FOUND", "proposal": a.proposal}
+            else: result = validate_proposal(__import__("csa_docx.change_scope.contract", fromlist=["ScopeProposal"]).ScopeProposal.from_dict(json.loads(proposal_path.read_text())))
+        print(json.dumps(result, indent=2, default=str) if getattr(a, "json", False) else json.dumps(result, indent=2, default=str))
+        return 0 if result.get("status") in {"READY", "NEEDS_INPUTS", "BUILT", None} else 2
     text = scope_entry(a.key)
     if text is None:
         keys = [l[4:].split(" ", 1)[0] for l in SCOPE_MAP.read_text(encoding="utf-8").splitlines()
@@ -2337,7 +2467,7 @@ def codex_profiles(config: Path | None = None) -> set[str]:
 def cli_profile_report(cli: str, config: Path | None = None) -> list[tuple[str, bool | None, str]]:
     """[(message, good, hint)] for one CLI as csa launches it headless: its cli.yaml line, its binary, and a codex
     --profile it names (the evo profile was missing on a machine once and every evo run failed)."""
-    tmpl = settings().get(f"{cli}_headless")
+    tmpl = resolve_model_template(settings().get(f"{cli}_headless"))
     if not tmpl:
         return [(f"{cli}: no '{cli}_headless' line in cli.yaml", False, "add one, or choose another CLI")]
     argv = shlex.split(tmpl)
@@ -2457,7 +2587,8 @@ def local_launch(cmdline: str = "") -> bool:
     """A local-model launch: CSA_LOCAL=1, or a codex command line that picks a --profile."""
     if os.environ.get("CSA_LOCAL", "").strip().lower() in ("1", "true", "yes", "on"):
         return True
-    return "--profile" in cmdline or "model_provider=\"ollama" in cmdline
+    return ("--profile" in cmdline
+            or ("model_provider=" in cmdline and "ollama" in cmdline.lower()))
 
 
 def required_reading(p: dict) -> list[str]:
@@ -2477,7 +2608,8 @@ def required_reading(p: dict) -> list[str]:
     return [str(x) for x in paths if x.is_file()]
 
 
-def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None, inline: bool = False) -> str:
+def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None,
+                 inline: bool = False, allow_output_tool: bool = False) -> str:
     inputs = parse_inputs(r.get("inputs", ""))
     values = {k: v for k, v, _ in inputs if v is not None}
     answer_workspace = r.get("verb") in ("answer", "draft")
@@ -2495,9 +2627,10 @@ def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None, i
     requested_section = values.get("SECTION", "")
     sec, label = split_section(requested_section)
     resolved = resolve_visible_section(p, label_display(sec, label)) if str(requested_section).strip() else {}
+    move_mode = r.get("verb") == "write" and str(values.get("MODE", "")).lower() == "move"
     if label:
         values["SECTION"], values["SUBSECTION"] = sec, label_display(sec, label)
-        if not answer_workspace:                  # answer/draft agents write a sheet, never a change file
+        if not answer_workspace and not move_mode:  # move writes a section file, never a change file
             cf = pick_change_file(p, sec, label)
             values["CHANGE_FILE"] = str(cf) if cf else f"reviews/ChangesCSA_<App>_Section{sec}_{label}.md (create it)"
     if resolved.get("stable_path"):
@@ -2507,18 +2640,31 @@ def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None, i
     missing = [k for k, _, req in inputs if req and not values.get(k)]
     if missing:
         die(f"`csa {r['verb']}` needs {', '.join(missing)}, e.g. `csa {r['verb']} <{missing[0].lower()}>`")
-    if answer_workspace:
+    writer_mode = str(values.get("WRITER_MODE") or p.get("v2_writer") or "legacy").strip().lower()
+    simple_v2 = bool(answer_workspace and Path(str(p.get("work_dir", ""))).name == "csa-work-v2"
+                    and writer_mode == "simple")
+    if simple_v2:
+        lines = ["Act as the CSA Writer. V2 supplies the evidence adapter only.",
+                 f"PROJECT={p.get('label')} ({p['key']})", "WORKSPACE=."]
+    elif answer_workspace or (inline and r.get("verb") == "improve"):
         values.pop("SOURCE_SET", None)
         lines = [f"Load this agent definition:\n{CANON_AGENTS / r['file']}\n", f"Act as the {r['title']}.\n",
                  f"PROJECT={p.get('label')} ({p['key']})  -- confirmed by the user via `csa use`; do not ask again.",
                  "WORKSPACE=."]
         if inline:
-            lines = [f"Act as the {r['title']}.",
+            # Inline/local prompts must be self-contained.  Embed the agent
+            # text when available, but do not tell the model to load files;
+            # this also keeps test and notebook callers independent of the
+            # repository-relative agent path.
+            agent_path = CANON_AGENTS / r['file']
+            agent_text = agent_path.read_text(encoding='utf-8') if agent_path.is_file() else ""
+            lines = ([agent_text] if agent_text else []) + [f"Act as the {r['title']}.",
                      f"PROJECT={p.get('label')} ({p['key']})", "WORKSPACE=inline inputs below"]
     else:
+        prompt_work_dir = str(_move_work(p)) if move_mode else p["work_dir"]
         lines = [f"Load this agent definition:\n{CANON_AGENTS / r['file']}\n", f"Act as the {r['title']}.\n",
                  f"PROJECT={p.get('label')} ({p['key']})  -- confirmed by the user via `csa use`; do not ask again.",
-                 f"PROJECT_CONTEXT={p['project_context']}", f"WORK_DIR={p['work_dir']}",
+                 f"PROJECT_CONTEXT={p['project_context']}", f"WORK_DIR={prompt_work_dir}",
                  f"WORKSPACE={p['project_root']}",
                  f"SOURCE_SET={values.pop('SOURCE_SET', p.get('default_source_set', ''))}"]
     order = [k for k, _, _ in inputs] + [k for k in values if k not in {i[0] for i in inputs}]
@@ -2547,6 +2693,52 @@ def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None, i
     if r.get("verb") == "write" and str(values.get("MODE", "")).lower() == "records":
         stage = "writer"
     is_local = local if local is not None else local_launch()
+    if simple_v2:
+        try:
+            sys.path.insert(0, str(FRAMEWORK))
+            from csa_docx import v2_writer
+            card_path = Path(str(values.get("CARD", "")))
+            if not card_path.is_absolute():
+                card_path = agent_working_dir(p, r) / card_path
+            card_json = card_path.with_suffix(".json")
+            card_data = json.loads(card_json.read_text(encoding="utf-8"))
+            if not card_data.get("package"):
+                base_json = card_json.parent / f"{card_path.name.split('.focus', 1)[0]}.json"
+                if base_json != card_json and base_json.is_file():
+                    base_data = json.loads(base_json.read_text(encoding="utf-8"))
+                    card_data["package"] = base_data.get("package", {})
+            answer_path = Path(str(values.get("ANSWER", ""))) if values.get("ANSWER") else None
+            if answer_path and not answer_path.is_absolute():
+                answer_path = agent_working_dir(p, r) / answer_path
+            errors_path = Path(str(values.get("ERRORS", ""))) if values.get("ERRORS") else None
+            if errors_path and not errors_path.is_absolute():
+                errors_path = agent_working_dir(p, r) / errors_path
+            packet = v2_writer.build_packet(
+                project=str(p.get("label", p.get("key", ""))),
+                subsection=str(values.get("SUBSECTION") or values.get("SECTION") or ""),
+                card=card_data,
+                package=card_data.get("package"),
+                answer=_read_text(answer_path),
+                errors=_read_text(errors_path),
+                only=values.get("ONLY"),
+            )
+            lines.append("\n" + v2_writer.render_prompt(
+                packet,
+                card_path=model_file_path(p, r, card_path),
+                sheet_path=str(values.get("SHEET", "")),
+                allow_output_tool=allow_output_tool,
+            ))
+            lines.append("WRITER_MODE=simple PACKET_HASH=" + packet["packet_hash"])
+            if values.get("SHEET") and values.get("CARD"):
+                lines.append("\nVALIDATE=PYTHONPATH=\"" + str(FRAMEWORK) + "\" \"" + framework_python()
+                             + "\" -m csa_docx.answer_sheet validate " + shlex.quote(str(values["SHEET"]))
+                             + " --card " + shlex.quote(str(values["CARD"]).replace(".md", ".json")))
+            return "\n".join(lines)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            die(f"simple V2 writer packet: {exc}")
+        finally:
+            if str(FRAMEWORK) in sys.path:
+                sys.path.remove(str(FRAMEWORK))
     if is_local and not inline:
         lines.append("\nCodex CLI tool rule: use `exec_command` for shell commands. Never call `exec`, which is not a supported CLI tool.")
     if answer_workspace:
@@ -2567,6 +2759,42 @@ def build_prompt(p: dict, r: dict, args: list[str], local: bool | None = None, i
                          "REQUIRED_READING (absolute paths: read them first). Write only SHEET. Do not inspect other "
                          "directories, search for files, open the source set, change file or Word document, or reconstruct any path.")
             lines.append("\nREQUIRED_READING:\n" + "\n".join(f"- {x}" for x in required_reading(p)))
+        if r.get("verb") == "answer":
+            # S607-S609: give small models the bounded contract and exact block
+            # obligations directly.  The full card remains authoritative for
+            # evidence text, while this section prevents rules being lost when
+            # the model does not open every required file.
+            try:
+                sys.path.insert(0, str(FRAMEWORK))
+                from csa_docx import answer_contract, answer_obligations
+                card_path = Path(str(values.get("CARD", "")))
+                if not card_path.is_file():
+                    card_path = local_path(p["work_dir"]) / "cards" / card_path.name
+                card_data = json.loads(card_path.with_suffix(".json").read_text(encoding="utf-8"))
+                only = [x.strip().upper() for x in str(values.get("ONLY", "")).split(",") if x.strip()]
+                obligations = card_data.get("obligations") or answer_obligations.build(card_data, only=only)
+                compact = json.dumps(obligations, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                lines.append("\n## Bounded answer context\n\n" + answer_contract.render())
+                lines.append("BLOCK OBLIGATIONS (JSON):\n" + compact)
+                lines.append(f"CONTEXT_VERSION={answer_contract.VERSION} CONTEXT_BYTES={len(compact.encode('utf-8'))}")
+                from csa_docx.answer_sheet import environment_priority_questions
+                priority_blocks = environment_priority_questions(card_data)
+                if priority_blocks:
+                    lines.append("\nWRITING PRIORITY (before returning SHEET): For block(s) " + ", ".join(priority_blocks) +
+                                 ", write production current state first. Treat UAT, test and development evidence as supplementary; "
+                                 "do not let it replace production coverage.")
+                package = card_data.get("package")
+                if isinstance(package, dict) and package.get("context") == "v2-native":
+                    package_json = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    lines.append("\nV2_NATIVE_SUBSECTION_PACKAGE (JSON):\n" + package_json)
+                    lines.append("V2_CONTEXT=v2-native PACKAGE_HASH=" + str(package.get("package_hash", "")))
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                # Older or hand-built cards remain valid.  Their existing prompt
+                # and validator path are unchanged when obligations are absent.
+                pass
+            finally:
+                if str(FRAMEWORK) in sys.path:
+                    sys.path.remove(str(FRAMEWORK))
         if not inline and values.get("SHEET") and values.get("CARD"):
             # `python3` on an agent's PATH can be Apple's command-line-tools stub: give the interpreter csa itself runs under
             lines.append("\nVALIDATE=PYTHONPATH=\"" + str(FRAMEWORK) + "\" \"" + framework_python() +
@@ -2625,6 +2853,146 @@ def task_cli(verb: str) -> str | None:
     return {k.strip(): v.strip() for k, v in pairs}.get(verb)
 
 
+def answer_profile(cli: str | None = None) -> dict:
+    """Return the opt-in bounded profile for a small answer model.
+
+    Provider selection remains a per-run CLI choice; this profile only adds
+    conservative context/output guidance for the named small-model route.
+    """
+    selected = cli or settings().get("small_model_answer_profile", "llama3b")
+    if selected in ("llama3b", "qwen8b", "small"):
+        return {
+            "name": str(settings().get("small_model_answer_profile", "llama3b")),
+            "context_bytes": int(settings().get("small_model_answer_context_bytes", 12000) or 12000),
+            "output_tokens": int(settings().get("small_model_answer_output_tokens", 1800) or 1800),
+            "fix_rounds": int(settings().get("small_model_answer_fix_rounds", 2) or 2),
+            "by_block": True,
+        }
+    return {"name": "default", "context_bytes": None, "output_tokens": None,
+            "fix_rounds": int(settings().get("answer_fix_rounds", 2) or 2), "by_block": False}
+
+
+def v2_advisory_mode(p: dict, writer_mode: str) -> bool:
+    """Whether V2 may leave validator failures for a later run.
+
+    V2 answers are customer-bound content.  Leaving a failed sheet in an
+    advisory lane allowed malformed summaries, repeated story text and missing
+    rows to reach the answer artefact without giving the configured writer a
+    chance to repair them.  Keep the helper for compatibility with callers,
+    but make the acceptance gate strict for every V2 writer mode.
+    """
+    return False
+
+
+def v2_answer_package(p: dict, number: str, card_path: Path) -> dict | None:
+    """S626: the V2 answer package for one subsection.
+
+    For a V2 project (``work_dir`` named ``csa-work-v2``) this builds the
+    native subsection evidence package (``v2repo.subsection_evidence``) and
+    returns it with the package hash and store revision recorded, so the
+    model call and the validation run share one scoped package.  A V1
+    project returns None: the legacy CSV-only answer path is unchanged, and
+    a V2 route never reads a csa-work/ file.
+    """
+    work = local_path(p["work_dir"])
+    if work.name != "csa-work-v2":
+        return None
+    sys.path.insert(0, str(FRAMEWORK))
+    try:
+        from csa_docx import v2_access
+        from csa_docx.v2repo import subsection_contract as _sc
+        from csa_docx.v2repo import subsection_evidence as _se
+        from csa_docx.v2repo.evidence_classification import classify_store as _classify_store
+        db = v2_access.active_db(work)
+        if db is None:
+            return None
+        gaps = v2_access.missing_tables(db)
+        if gaps:
+            die("missing V2 table(s) " + ", ".join(gaps) + "; no fallback to csa-work/ files")
+        # Intake classification is a pre-write framework step.  Rebuilding it
+        # here makes a fresh answer see newly ingested rows even when their
+        # legacy question/subsection fields are still blank.
+        classification = _classify_store(db, str(p["key"]), commit=True)
+        card = json.loads(card_path.with_suffix(".json").read_text(encoding="utf-8"))
+        key = str(card.get("key") or number)
+        title = str(card.get("title") or card.get("heading") or key)
+        questions = card.get("questions") or []
+        question = str((questions[0] if questions else {}).get("text") or title)
+        contract = _sc.build(title, question, application_view="application")
+        requested_ids = set()
+        for block in (card.get("obligations") or {}).get("blocks", {}).values():
+            # Block routing is the card's authoritative question-to-evidence
+            # mapping.  Include both the compact digest and explicit rows so
+            # the native package contains every citeable ID the validator can
+            # legitimately accept.  Finding-level IDs below are retained for
+            # cards that carry narrower obligations.
+            requested_ids.update(str(i).upper() for i in block.get("evidence_ids", []) if i)
+            requested_ids.update(str(i).upper() for i in block.get("digest_ids", []) if i)
+            for item in block.get("must_preserve", []) + block.get("findings", []):
+                requested_ids.update(str(i).upper() for i in item.get("evidence_ids", []) if i)
+        # Carried-forward facts are also routed evidence. Include their IDs
+        # in the native package instead of exposing citation fields as a
+        # second writer authority.
+        for item in card.get("keep", []) or []:
+            if isinstance(item, dict):
+                requested_ids.update(str(i).upper() for i in item.get("evidence_ids", []) if i)
+                requested_ids.update(str(i).upper() for i in item.get("capture_ids", []) if i)
+        for block in (card.get("evidence") or {}).values():
+            requested_ids.update(str(row.get("id")).upper() for row in block.get("rows", [])
+                                 if isinstance(row, dict) and row.get("id"))
+            # Some card findings are routed through the compact digest. The
+            # IDs are still citeable when the native store contains the
+            # corresponding accepted evidence row; the package builder filters
+            # missing/rejected IDs at the database boundary.
+            requested_ids.update(str(i).upper() for i in block.get("digest_ids", []) if i)
+        # Source-file routing closes the intake-to-answer gap for new evidence
+        # that has not received a legacy question/subsection tag yet. The native
+        # package still narrows matches to owned hosts and preserves review state.
+        source_terms = [title]
+        source_base = re.sub(r"\b(observations?|inventory|behaviour|behavior|tooling|management)\b", " ", title,
+                             flags=re.IGNORECASE)
+        source_base = " ".join(source_base.split())
+        if source_base and source_base.casefold() != title.casefold():
+            source_terms.append(source_base)
+            if source_base.casefold().endswith("y"):
+                source_terms.append(source_base[:-1] + "ies")
+        # The requirement question is deliberately plain-language and does not
+        # contain all of the technical vocabulary used by the Discovery rows.
+        # Add the selected topic-frame search terms to the bounded native
+        # package as well.  Without this, Storage & Data Transfer was routed
+        # mainly from the legacy card IDs, which left production flow, share
+        # and transfer-control evidence out of the package even when it was in
+        # the V2 store.  The package remains bounded and application-scoped.
+        frame_terms = []
+        try:
+            from csa_docx import topic_frames as _tf
+            frame = _tf.frame_for(title) or {}
+            for slot in frame.get("slots", []):
+                for value in (slot.get("search", []) or []) + (slot.get("look_for", []) or []):
+                    value = str(value).strip()
+                    if value and value.casefold() not in {x.casefold() for x in frame_terms}:
+                        frame_terms.append(value)
+        except Exception:
+            frame_terms = []
+        package_terms = [question] + frame_terms
+        pkg = _se.build_package(db, subsection_key=key, application_key=str(p["key"]),
+                                question=question, terms=package_terms, source_terms=source_terms,
+                                contract=contract, evidence_ids=sorted(requested_ids))
+        pkg["classification_run"] = classification
+        import hashlib
+        import json as _json
+        body = {k: v for k, v in pkg.items()
+                if k not in ("revision", "package_hash", "context", "model_profile")}
+        pkg["package_hash"] = hashlib.sha256(
+            _json.dumps(body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()[:16]
+        pkg["context"] = "v2-native"
+        pkg["model_profile"] = "v2-subsection-answering"
+        return pkg
+    finally:
+        if str(FRAMEWORK) in sys.path:
+            sys.path.remove(str(FRAMEWORK))
+
+
 _TL = threading.local()
 LAST_MESSAGE: Path | None = None     # per thread: see _TL (parallel answer blocks)
 
@@ -2635,7 +3003,10 @@ def sheet_from_last_message(sheet: Path) -> bool:
     if sheet.is_file() or not LAST_MESSAGE or not LAST_MESSAGE.is_file():
         return False
     text = LAST_MESSAGE.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"^##\s+B1\b", text, re.M)
+    # Focused block calls may return B1, B2, B3 or F1.  The old B1-only
+    # fallback made later blocks look empty even though the model had finished
+    # them in its final response.
+    m = re.search(r"^##\s+[BCF]\d+\b", text, re.M)
     if not m:
         return False
     body = re.sub(r"\n```\s*$", "", text[m.start():].rstrip()) + "\n"
@@ -2706,9 +3077,26 @@ def _launch(p: dict, r: dict, args: list[str], a) -> int:
         # (output captured or redirected, run by another agent or a script) those codes land in the log as text.
         mode = "headless"
         print("csa: no terminal here, so the agent runs headless (no interactive UI)", file=sys.stderr)
-    tmpl = settings().get(f"{cli}_{mode}")
+    framework_owned_answer = (r.get("verb") in ("answer", "draft")
+                              and local_path(p.get("work_dir", "")).name == "csa-work-v2")
+    framework_owned_improve = (r.get("verb") == "improve" and local_path(p.get("work_dir", "")).name == "csa-work-v2")
+    template_key = f"{cli}_{mode}"
+    # Simple V2 answers are self-contained packets.  Give them a dedicated
+    # answer-only profile so MCP servers are not started just to write prose.
+    simple_answer = (r.get("verb") in ("answer", "draft", "improve") and
+                     any(str(x).upper() == "WRITER_MODE=SIMPLE" for x in args))
+    if r.get("verb") == "improve" and settings().get(f"{cli}_answer_{mode}"):
+        simple_answer = True
+    if simple_answer and settings().get(f"{cli}_answer_{mode}"):
+        template_key = f"{cli}_answer_{mode}"
+    # Improve is a bounded JSON proposal, so local V2 Improve runs must use
+    # the same tool-free answer transport even when no writer-mode flag was
+    # supplied by the browser or CLI caller.
+    if r.get("verb") == "improve" and settings().get(f"{cli}_answer_{mode}"):
+        template_key = f"{cli}_answer_{mode}"
+    tmpl = settings().get(template_key)
     template_args = shlex.split(tmpl or "")
-    closed = (r.get("verb") in ("answer", "draft") and mode == "headless"
+    closed = (r.get("verb") in ("answer", "draft", "improve") and mode == "headless"
               and local_launch(tmpl or "") and template_args and Path(template_args[0]).name == "codex"
               and not getattr(a, "print", False))
     closed = bool(closed)
@@ -2718,7 +3106,8 @@ def _launch(p: dict, r: dict, args: list[str], a) -> int:
         provider = _fw_json("csa_docx.closed_answer", "resolve", "--template", tmpl or "")
         if provider.get("status") != "OK":
             die("this local answer runner has no closed generation transport; refusing an unrestricted agent call")
-    prompt = build_prompt(p, r, args, local=local_launch(tmpl or ""), inline=closed)
+    prompt = build_prompt(p, r, args, local=local_launch(tmpl or ""), inline=closed,
+                          allow_output_tool=(framework_owned_answer and mode == "interactive"))
     if getattr(a, "print", False):
         print(prompt)
         return 0
@@ -2726,22 +3115,42 @@ def _launch(p: dict, r: dict, args: list[str], a) -> int:
         die(f"no '{cli}_{mode}' command in .agents/cli.yaml")
     LAST_MESSAGE = _TL.last = None
     if "{last}" in tmpl and not closed:  # codex exec --output-last-message: the agent's final reply, kept for a fallback
-        LAST_MESSAGE = _TL.last = STATE_DIR / "tmp" / f"last-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}.md"
+        # Browser/project workers may not be allowed to write the shared
+        # framework state directory. Keep this transient provider artifact in
+        # the selected project's writable work area instead.
+        runtime_dir = local_path(p.get("work_dir") or str(STATE_DIR / "tmp")) / "improve-runtime"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        LAST_MESSAGE = _TL.last = runtime_dir / f"last-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}.md"
         LAST_MESSAGE.parent.mkdir(parents=True, exist_ok=True)
     argv = [prompt if t == "{prompt}" else str(LAST_MESSAGE) if t == "{last}" else t for t in shlex.split(tmpl)]
     if not shutil.which(argv[0]):
         print(prompt)
         die(f"'{argv[0]}' is not on PATH. Prompt printed above; paste it into your CLI.")
     run_cwd = agent_working_dir(p, r)
+    # V2 answers use one provider-neutral completion handshake: the model is
+    # given a SHEET= path, and the supervisor closes the child after that
+    # artifact is newly written and stable.  Legacy retains its existing
+    # interactive lifecycle below.
+    expected_output = answer_output_path(args, run_cwd) if framework_owned_answer else None
+    expected_start = None
+    if expected_output is not None:
+        try:
+            st = expected_output.stat()
+            expected_start = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            expected_start = (0, 0)
     worker_env = None
     if closed:
         sys.path.insert(0, str(FRAMEWORK))
         from csa_docx.closed_answer import inline_inputs
         inputs, output = inline_inputs(args, run_cwd)
-        job = STATE_DIR / "tmp" / f"closed-answer-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}.json"
+        job_dir = local_path(p.get("work_dir") or str(STATE_DIR / "tmp")) / "improve-runtime"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        job = job_dir / f"closed-answer-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}.json"
         job.parent.mkdir(parents=True, exist_ok=True)
         _TL.closed_job = job
         job.write_text(json.dumps({"provider": provider, "prompt": prompt + "\n" + inputs,
+                                   "kind": "improve" if r.get("verb") == "improve" else "answer",
                                    "output": str(output), "timeout_s": None}), encoding="utf-8")
         argv = [_py, "-m", "csa_docx.closed_answer", "generate", "--job", str(job)]
         # The worker needs the framework on its import path, without exposing it to the model.
@@ -2751,10 +3160,10 @@ def _launch(p: dict, r: dict, args: list[str], a) -> int:
         i = argv.index("exec") + 1 if "exec" in argv else 1
         argv[i:i] = _closed_sandbox_args(argv)
     print(f"{C['d']}launching {cli} ({mode}) as {r['title']} in {run_cwd}{C['0']}", file=sys.stderr)
-    if r.get("verb") not in ("answer", "draft"):
+    if r.get("verb") not in ("answer", "draft", "improve"):
         return subprocess.call(argv, cwd=str(run_cwd))
     turn_marker = None
-    if not closed:
+    if not closed and not framework_owned_answer:
         candidate = STATE_DIR / "tmp" / f"turn-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}.json"
         hook = turn_end_args(argv, mode, candidate)
         if hook:                                    # the interactive window never exits by itself: see turn_end_args
@@ -2766,8 +3175,11 @@ def _launch(p: dict, r: dict, args: list[str], a) -> int:
     # The caller still validates any sheet written before a timeout or non-zero exit.
     # A headless call never reads our stdin (codex exec waits on it when it is an open pipe), and a call that shows no
     # sign of life (no CPU, no connection to its model) for answer_stall_minutes is stopped and started again.
-    timeout_min = float(settings().get("answer_call_timeout_minutes", 0) or 0)       # an absolute cap, off by default
+    # Completion is not limited by model name or provider. Generic idle/stall
+    # checks below stop a call that has no progress or response.
+    timeout_min = 0
     idle_min = float(settings().get("answer_idle_minutes", 25) or 0)                   # no work produced for this long: stop
+    browser_close_quiet_s = float(settings().get("answer_browser_close_quiet_seconds", 5) or 5)
     heartbeat_min = float(settings().get("answer_heartbeat_minutes", 10) or 0)
     stall_min = float(settings().get("answer_stall_minutes", 3) or 0)
     no_work_min = float(settings().get("answer_no_work_minutes", 60) or 0)             # busy but nothing written: stop
@@ -2777,38 +3189,89 @@ def _launch(p: dict, r: dict, args: list[str], a) -> int:
     from csa_docx.session_activity import Activity
 
     def stop(proc) -> None:
-        proc.terminate()
+        if framework_owned_answer and os.name == "posix":
+            # Interactive CLIs can leave a child renderer/session attached to
+            # the terminal. V2 owns the process group so completing one block
+            # closes the whole step before the next block starts.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.terminate()
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            proc.kill(); proc.wait()
+            if framework_owned_answer and os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            proc.wait()
 
     for attempt in range(restarts + 1):
         proc = subprocess.Popen(argv, cwd=str(run_cwd), stdin=subprocess.DEVNULL if mode == "headless" else None,
-                                env=worker_env)
+                                env=worker_env, start_new_session=framework_owned_answer)
         began, next_beat = time.time(), time.time() + heartbeat_min * 60 if heartbeat_min else float("inf")
         watch = Watch(proc.pid, stall_min * 60) if stall_check_wanted(stall_min, turn_marker) else None
         seen = Activity(run_cwd, began - 2)                             # this call's own agent session, when it keeps a log
         stalled = False
         mark, last_work = work_signature(run_cwd), time.time()         # the idle clock restarts whenever work is produced
+        expected_changed_at = None
+        _TL.last_output_signature = None
         start_mark = mark
         if turn_marker is not None:
             turn_marker.unlink(missing_ok=True)
         try:
             while True:
                 try:
-                    return proc.wait(timeout=5 if turn_marker is not None else 30)
+                    # Output-supervised V2 steps must notice a completed file
+                    # promptly; legacy keeps its slower polling cadence.
+                    poll_s = 2 if expected_output is not None else (5 if turn_marker is not None else 30)
+                    return proc.wait(timeout=poll_s)
                 except subprocess.TimeoutExpired:
                     elapsed = time.time() - began
                     now_mark = work_signature(run_cwd)
-                    if turn_ended_with_work(turn_marker, start_mark, now_mark):
-                        print(f"{C['d']}the agent's turn ended with its answer written; closing its window "
-                              f"and checking the sheet.{C['0']}", file=sys.stderr, flush=True)
+                    if expected_output is not None:
+                        try:
+                            st = expected_output.stat()
+                            current_output = (st.st_size, st.st_mtime_ns)
+                            if expected_start is not None and current_output != expected_start:
+                                if expected_changed_at is None or current_output != getattr(_TL, "last_output_signature", None):
+                                    expected_changed_at = time.time()
+                                    _TL.last_output_signature = current_output
+                        except OSError:
+                            current_output = None
+                        if answer_output_ready(expected_output, expected_start, time.time(), expected_changed_at):
+                            print(f"{C['d']}the V2 answer artifact is written and stable; closing the model step "
+                                  f"and validating it before the next step.{C['0']}",
+                                  file=sys.stderr, flush=True)
+                            stop(proc)
+                            return 0
+                    if browser_turn_ready(turn_marker, start_mark, now_mark):
+                        print(f"{C['d']}the agent's turn ended with new answer work; closing its window "
+                              f"and checking the block before moving on.{C['0']}",
+                              file=sys.stderr, flush=True)
                         stop(proc)
                         turn_marker.unlink(missing_ok=True)
                         return 0
+                    if turn_marker is not None and turn_marker.is_file() and now_mark == start_mark:
+                        print(f"{C['y']}the agent turn ended, but this block has produced no patch; "
+                              f"keeping the step open until its work is present.{C['0']}",
+                              file=sys.stderr, flush=True)
+                        turn_marker.unlink(missing_ok=True)
                     if now_mark != mark:
                         mark, last_work = now_mark, time.time()
+                    if browser_work_close_ready(mode, worker_env or os.environ, start_mark, now_mark,
+                                                last_work, time.time(), browser_close_quiet_s):
+                        print(f"{C['d']}the browser answer wrote its patch; closing the window after the grace period "
+                              f"and checking the sheet.{C['0']}", file=sys.stderr, flush=True)
+                        stop(proc)
+                        if turn_marker is not None:
+                            turn_marker.unlink(missing_ok=True)
+                        return 0
                     last_active = seen.last() if idle_min else None
                     if idle_stop(last_work, last_active, time.time(), idle_min, no_work_min):
                         if idle_expired(max(last_work, last_active or 0), time.time(), idle_min):
@@ -2952,14 +3415,16 @@ def _remember_tables(cards: Path, key: str, card_json: Path, sheet: Path) -> Non
     _fw_json("csa_docx.answer_sheet", "best-rows", sheet, "--card", card_json)
 
 
-def _reader_pass(work: Path, cards: Path, key: str, sheet: Path) -> None:
+def _reader_pass(work: Path, cards: Path, key: str, sheet: Path, model_cli: str | None = None) -> None:
     """After an answer is written: one advisory call reads the whole sheet as the customer (contradictions between blocks,
     terms a customer may not know, repeated wording, claims beyond the cited facts). It never edits the sheet; its report is
-    saved as <KEY>.review.md and added to <KEY>.RESULT.md. cli.yaml: answer_reader_pass, answer_reader_cli."""
+    saved as <KEY>.review.md and added to <KEY>.RESULT.md. The answer run's
+    selected CLI is used for this pass; ``answer_reader_cli`` is only the
+    fallback when no answer CLI was selected."""
     if str(settings().get("answer_reader_pass", "true")).strip().lower() not in ("1", "true", "yes", "on"):
         return
-    cli = str(settings().get("answer_reader_cli", "claude") or "claude")
-    tmpl = settings().get(f"{cli}_headless")
+    cli = str(model_cli or settings().get("answer_reader_cli", "claude") or "claude")
+    tmpl = resolve_model_template(settings().get(f"{cli}_headless"))
     if not tmpl or not shutil.which(shlex.split(tmpl)[0]):
         return
     print(f"{C['b']}Reader pass ({cli}): reading the whole subsection as the customer...{C['0']}", flush=True)
@@ -2971,14 +3436,15 @@ def _reader_pass(work: Path, cards: Path, key: str, sheet: Path) -> None:
         print(f"{C['y']}Reader pass did not run: {res.get('message', res.get('status'))}{C['0']}", file=sys.stderr)
 
 
-def _rating_pass(work: Path, cards: Path, key: str, sheet: Path, card_json: Path) -> None:
+def _rating_pass(work: Path, cards: Path, key: str, sheet: Path, card_json: Path, model_cli: str | None = None) -> None:
     """After the reader pass: one call scores each answer block 1 to 10; the last three runs are kept in
     <work>/ratings/<KEY>.json and shown on the Draft answers page. Never edits the sheet.
-    cli.yaml: answer_rating_pass, answer_rating_cli."""
+    The answer run's selected CLI is used for this pass; ``answer_rating_cli``
+    is only the fallback when no answer CLI was selected."""
     if str(settings().get("answer_rating_pass", "true")).strip().lower() not in ("1", "true", "yes", "on"):
         return
-    cli = str(settings().get("answer_rating_cli", "claude") or "claude")
-    tmpl = settings().get(f"{cli}_headless")
+    cli = str(model_cli or settings().get("answer_rating_cli", "claude") or "claude")
+    tmpl = resolve_model_template(settings().get(f"{cli}_headless"))
     if not tmpl or not shutil.which(shlex.split(tmpl)[0]):
         return
     print(f"{C['b']}Rating pass ({cli}): scoring each block 1 to 10...{C['0']}", flush=True)
@@ -3120,6 +3586,141 @@ def project_stage(p: dict) -> str:
     return str(p.get("stage") or "draft").strip().lower()
 
 
+V2_ROUTE_COMMANDS = {
+    "answer": "v2-compatibility-adapter",
+    "draft": "v2-compatibility-adapter",
+    "author": "v2-compatibility-adapter",
+    "ev": "v2-compatibility-adapter",
+    "gap-check": "v2-native",
+    "index": "v2-native",
+    "intake": "v2-native",
+    "ingest": "v2-native",
+    "validate": "v2-compatibility-adapter",
+    "card": "v2-compatibility-adapter",
+    "figure": "v1-native",
+    "figures": "v1-native",
+}
+
+
+def v2_route(p: dict, command: str, *, adapter: bool | None = None, note: str = "") -> dict:
+    """The route diagnostic for one command (S622): `v1-native`, `v2-native` or
+    `v2-compatibility-adapter`, with the SQLite path and database revision for a V2 project.
+    A V2 route that cannot read its store fails BLOCKED; there is no fallback to csa-work/ files."""
+    sys.path.insert(0, str(FRAMEWORK))
+    from csa_docx import v2_access
+    is_adapter = adapter if adapter is not None else (command in V2_ROUTE_COMMANDS and V2_ROUTE_COMMANDS[command] == "v2-compatibility-adapter")
+    state = str(p.get("answer_route") or "").strip().lower()
+    out = v2_access.route(command, work_dir=local_path(p["work_dir"]),
+                          adapter=bool(is_adapter),
+                          project=str(p.get("label", p["key"])),
+                          route_state=state if command in {"answer", "draft", "author", "ev", "validate", "card"} else "")
+    out["project_route_state"] = state or out.get("route_state")
+    out["adapter"] = bool(is_adapter)
+    out["writer_mode"] = str(p.get("v2_writer") or "legacy")
+    if state == "v2-native" and command in {"answer", "draft", "author"}:
+        gate = project_cutover_gate(p)
+        out["cutover_gate"] = gate
+        if gate["status"] not in ("READY", "READY_WITH_WARNINGS"):
+            out.update({
+                "status": "BLOCKED",
+                "requested_route": "v2-native",
+                "route": "v2-compatibility-adapter",
+                "route_state": "v2-compatibility",
+                "project_route_state": "v2-compatibility",
+                "adapter": True,
+                "message": "native answer route blocked by cutover gate; compatibility rollback remains explicit",
+            })
+    if note:
+        out["note"] = note
+    return out
+
+
+def project_cutover_gate(p: dict) -> dict:
+    """Read-only acceptance gate for selecting native V2 answering for one project."""
+    work = local_path(p["work_dir"])
+    db = work / "csa.sqlite"
+    checks = {}
+    route = v2_route(p, "gap-check")
+    checks["schema"] = route.get("status") not in ("BLOCKED", "ERROR") and not route.get("missing_tables")
+    checks["sources"] = False
+    checks["provenance"] = False
+    checks["scope"] = False
+    checks["v2_acceptance"] = False
+    if db.is_file() and checks["schema"]:
+        import sqlite3
+        try:
+            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as con:
+                checks["sources"] = con.execute("SELECT count(*) FROM indexed_file").fetchone()[0] > 0
+                total = con.execute("SELECT count(*) FROM evidence").fetchone()[0]
+                with_source = con.execute("SELECT count(*) FROM evidence WHERE trim(coalesce(source_title, '')) != ''").fetchone()[0]
+                checks["provenance"] = total > 0 and total == with_source
+                app = str(p.get("application") or p.get("key") or "").strip()
+                checks["scope"] = bool(app and con.execute(
+                    "SELECT count(*) FROM application_scope WHERE application_key=? AND active=1 AND review_state='accepted'",
+                    (app,)).fetchone()[0])
+        except Exception:
+            pass
+
+    acceptance = work / "acceptance"
+    def accepted(name: str) -> bool:
+        path = acceptance / name
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value.get("status") in ("OK", "accepted", "READY") and bool(value.get("recorded_at"))
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    checks["dual_run"] = accepted("dual-run.json")
+    checks["draft_lane"] = accepted("draft-lane.json")
+
+    # The shallow checks above are useful diagnostics, but they are not sufficient
+    # to select the native writer.  In particular, source_title presence is not
+    # recorded provenance, and an accepted scope row is not proof that a fresh
+    # scope rebuild agrees with the store.  Reuse the read-only V2 acceptance gate
+    # so a project cannot be native-ready here while `csa v2 acceptance` says it is
+    # not ready.  The native audit is deliberately not a cutover prerequisite:
+    # it is produced by the first successful native answer validation and is
+    # required later by the retirement/finalisation gate.
+    acceptance_result = {}
+    try:
+        acceptance_result = _v2_acceptance(p, work, str(p.get("application") or p.get("key") or ""))
+        checks["v2_acceptance"] = acceptance_result.get("status") == "OK"
+        provenance = acceptance_result.get("provenance") or {}
+        checks["provenance"] = checks["provenance"] and (
+            provenance.get("checked", 0) > 0
+            and provenance.get("canonical", 0) == provenance.get("checked", 0)
+            and provenance.get("ambiguous", 0) == 0
+            and provenance.get("unresolved", 0) == 0
+            # The provenance table may retain a record for an evidence row that
+            # was subsequently rejected; every currently active row must still
+            # have a canonical recorded row.
+            and provenance.get("recorded_rows", 0) >= provenance.get("checked", 0)
+        )
+        checks["scope"] = checks["scope"] and all(
+            item.get("ok") for item in acceptance_result.get("checks", [])
+            if item.get("check") == "stored scope equals a scope rebuild from V2 records"
+        )
+    except Exception as exc:
+        acceptance_result = {"status": "ERROR", "error": str(exc)}
+        checks["v2_acceptance"] = False
+
+    ready = all(checks.values())
+    warnings = []
+    return {
+        "status": "READY_WITH_WARNINGS" if ready and warnings else ("READY" if ready else "BLOCKED"),
+        "project": p.get("key", ""),
+        "route": "v2-native" if ready else "v2-compatibility-adapter",
+        "checks": checks,
+        "acceptance": acceptance_result,
+        "rollback": {"route": "v2-compatibility", "required": True,
+                      "snapshot": str(acceptance / "legacy-snapshot.json")},
+        "warnings": warnings,
+        "message": ("all native cutover gates passed with warnings" if ready and warnings else
+                     "all native cutover gates passed" if ready else
+                     "native answering is refused until every gate passes"),
+    }
+
+
 def answer_blocks_failing(res: dict) -> set[str]:
     """The answer-sheet blocks that the check's errors name (csa_docx.answer_blocks.failing); "*" when an error belongs
     to no block, so the whole sheet goes back."""
@@ -3133,6 +3734,17 @@ def answer_blocks_failing(res: dict) -> set[str]:
         else:
             out.add(q if re.fullmatch(r"[BCF]\d+", q) else "*")
     return out
+
+
+def repair_findings(res: dict, only: set[str] | None = None) -> list[dict]:
+    """Return only blocking findings relevant to a focused repair.
+
+    Warnings remain available to reporting and to the optional content pass, but
+    must not turn an otherwise valid answer into a repair request.
+    """
+    return [f for f in res.get("findings", [])
+            if f.get("level") == "ERROR"
+            and (only is None or (f.get("question") or "").upper() in only or not f.get("question"))]
 
 
 def _author_cards(p: dict, a, draft: bool = False) -> int:
@@ -3157,7 +3769,14 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
     cards.mkdir(parents=True, exist_ok=True)
     card_md, sheet, errs = cards / f"{key}.md", cards / f"{key}.answer.md", cards / f"{key}.errors.md"
     card_json = card_md.with_suffix(".json")
-    matrix = work / "evidence-matrix.csv"
+    matrix = work / "evidence-matrix.csv" if work.name != "csa-work-v2" else None
+    answer_route = v2_route(p, "draft" if draft else "answer", note="card and validator evidence through the v2 matrix adapter" if matrix is None else "")
+    if answer_route.get("status") == "BLOCKED":
+        die(answer_route.get("message", "the V2 store cannot be read"))
+    selected_writer_mode = str(getattr(a, "writer_mode", "") or p.get("v2_writer") or "legacy").strip().lower()
+    if work.name == "csa-work-v2" and selected_writer_mode not in ("legacy", "simple"):
+        die("--writer-mode must be legacy or simple")
+    answer_route["writer_mode"] = selected_writer_mode
     started = time.time()
     before = _matrix_ids(work)
     track_draft_run = draft and not getattr(a, "print", False)
@@ -3228,6 +3847,42 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
         if out.get("status") != "OK":
             die(f"the section card could not be built: {out.get('message', out)}")
         print(f"{C['b']}Card {card_md.name}: {len(out['questions'])} question(s), about {out['tokens']} tokens.{C['0']}")
+        if work.name == "csa-work-v2":
+            # S626: the native subsection evidence package is built before the model
+            # call and carried on the card, so the prompt and the validator share it
+            pkg = v2_answer_package(p, number, card_md)
+            if pkg is not None:
+                card_data = json.loads(card_json.read_text(encoding="utf-8"))
+                card_data["package"] = pkg
+                # V2 simple answers have one evidence authority. Remove any
+                # slices/plans left by older runs so stale derived IDs cannot
+                # re-enter the writer or validator.
+                card_data.pop("v2_evidence_slices", None)
+                card_data.pop("v2_answer_plan", None)
+                card_json.write_text(json.dumps(card_data), encoding="utf-8")
+                print(f"{C['d']}V2 evidence package: hash {pkg['package_hash']}, revision "
+                      f"{pkg['revision'].get('modified_ns')} (context v2-native){C['0']}", file=sys.stderr)
+                answer_route["package_hash"] = pkg["package_hash"]
+                answer_route["revision"] = pkg["revision"]
+                answer_route["model_profile"] = pkg["model_profile"]
+                answer_route["note"] = "native V2 subsection evidence package (v2-native context)"
+            else:
+                answer_route["note"] = "legacy compatibility run (explicitly marked)"
+        if answer_route.get("package_hash"):
+            answer_route["validation_result"] = None          # filled by check() below
+        if selected_writer_mode == "simple":
+            sys.path.insert(0, str(FRAMEWORK))
+            try:
+                from csa_docx import v2_writer
+                data = json.loads(card_json.read_text(encoding="utf-8"))
+                packet = v2_writer.build_packet(project=str(p.get("label", p.get("key", ""))),
+                                                subsection=str(key), card=data,
+                                                package=data.get("package"),
+                                                answer=_read_text(sheet), errors=_read_text(errs))
+                answer_route["writer_packet_hash"] = packet["packet_hash"]
+            finally:
+                if str(FRAMEWORK) in sys.path:
+                    sys.path.remove(str(FRAMEWORK))
 
     held_dir = work / "held-from-model"
 
@@ -3278,12 +3933,22 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
             run_a.cli = repair_cli_override
         chosen_cli = (getattr(run_a, "cli", None) or os.environ.get("CSA_CLI") or task_cli(verb)
                       or settings().get("default_cli", "codex"))
+        profile = answer_profile(chosen_cli)
+        call_extra = list(extra)
+        selected_writer_mode = str(getattr(run_a, "writer_mode", "") or p.get("v2_writer") or "legacy").strip().lower()
+        if local_path(p["work_dir"]).name == "csa-work-v2" and selected_writer_mode != "legacy":
+            if selected_writer_mode != "simple":
+                die("--writer-mode must be legacy or simple")
+            call_extra.append("WRITER_MODE=simple")
+        if profile["name"] != "default":
+            call_extra.append(f"ANSWER_PROFILE={profile['name']}")
+            call_extra.append(f"OUTPUT_TOKEN_BUDGET={profile['output_tokens']}")
         draft_run("RUNNING", f"model pass {kind}", "REPAIRING" if kind != "answer" else "GENERATING",
                   blocks or ["all"], model=chosen_cli)
         hold_old_sheets()
         try:
             route = agent(verb)
-            rc = launch(p, route, answer_launch_args(p, route, number, card or card_md, out, extra), run_a)
+            rc = launch(p, route, answer_launch_args(p, route, number, card or card_md, out, call_extra), run_a)
         finally:
             release_held()
         sheet_from_last_message(out)
@@ -3353,8 +4018,7 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
                       kind=kind, blocks=ids)
 
     def error_lines(res: dict, only: set[str] | None = None) -> list[str]:
-        blocking = [f for f in res.get("findings", []) if f.get("level") == "ERROR"
-                    and (only is None or (f.get("question") or "").upper() in only or not f.get("question"))]
+        blocking = repair_findings(res, only)
         lines = [f"- {f['level']} {f['code']} {f.get('question') or ''}: {f['message']}" for f in blocking]
         if only is not None:            # a block that is rewritten anyway is sent its content warnings: fix them in the same call
             lines += [f"- CHECK {f['code']} {f.get('question')}: {f['message']}" for f in res.get("findings", [])
@@ -3382,9 +4046,27 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
             return {"status": "ERROR", "findings": [{"level": "ERROR", "code": "NO_SHEET", "question": None,
                                                      "message": f"the answer agent wrote no {sheet.name}. Write the whole sheet "
                                                      f"with your file tool to exactly this path: {sheet}"}], "searches": {}}
-        return _fw_json("csa_docx.answer_sheet", "validate", sheet, "--card", card_json, "--matrix", matrix,
-                        "--new-ids", ",".join(sorted((_matrix_ids(work) - before) | lead_ids)), *(["--draft"] if draft else []), *(["--relaxed"] if draft else []),
-                        *(["--previous", sheet.with_suffix(".prev.md")] if sheet.with_suffix(".prev.md").is_file() else []))
+        if matrix is None:
+            with _evidence_matrix_path(p) as adapter_matrix:
+                res = _fw_json("csa_docx.answer_sheet", "validate", sheet, "--card", card_json, "--matrix", adapter_matrix,
+                               "--new-ids", ",".join(sorted((_matrix_ids(work) - before) | lead_ids)), *(["--draft"] if draft else []), *(["--relaxed"] if draft else []),
+                               *(["--previous", sheet.with_suffix(".prev.md")] if sheet.with_suffix(".prev.md").is_file() else []))
+        else:
+            res = _fw_json("csa_docx.answer_sheet", "validate", sheet, "--card", card_json, "--matrix", matrix,
+                           "--new-ids", ",".join(sorted((_matrix_ids(work) - before) | lead_ids)), *(["--draft"] if draft else []), *(["--relaxed"] if draft else []),
+                           *(["--previous", sheet.with_suffix(".prev.md")] if sheet.with_suffix(".prev.md").is_file() else []))
+        res.setdefault("route", answer_route)
+        if answer_route.get("package_hash"):
+            answer_route["validation_result"] = res.get("status")
+            route_record = dict(answer_route)
+            route_record["validation_findings"] = [
+                {k: f.get(k) for k in ("level", "code", "question", "message")}
+                for f in res.get("findings", [])
+            ]
+            route_record["recorded_at"] = datetime.now(timezone.utc).isoformat()
+            (cards / f"{key}.answer.route.json").write_text(
+                json.dumps(route_record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return res
 
     def parallel_blocks() -> list[str]:
         """The blocks to answer one call each (cli.yaml answer_by_block: true), from the card; [] means one call."""
@@ -3400,8 +4082,9 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
         """Answer this run block by block? The card has enough blocks, and each call exits by itself (by_block_run)."""
         cli = (getattr(a, "cli", None) or os.environ.get("CSA_CLI") or task_cli("draft" if draft else "answer")
                or settings().get("default_cli", "codex"))
-        return bool(parallel_blocks()) and by_block_run(getattr(a, "headless", False),
-                                                        settings().get(f"{cli}_interactive") or "")
+        return bool(parallel_blocks()) and by_block_run(
+            getattr(a, "headless", False), settings().get(f"{cli}_interactive") or "",
+            framework_owned=(local_path(p["work_dir"]).name == "csa-work-v2"))
 
     def parallel_answer(ids: list[str], resume: bool = False) -> int:
         """First answer, one focused call per block (its own evidence only), then the analysis frame from the merged
@@ -3448,9 +4131,10 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
               f"({workers} at a time): {', '.join(content_ids)}{C['0']}")
         got, missing = [], list(content_ids)
 
-        def merge_result(result: tuple[str, int]) -> None:
+        def merge_result(result: tuple[str, int]) -> bool:
             bid, rc = result
             part = cards / f"{key}.patch-{bid}.md"
+            completed = False
             if part.is_file() and part.stat().st_size:
                 mg = _fw_json("csa_docx.answer_blocks", "merge", sheet, "--patch", part, "--only", bid)
                 if mg.get("normalized"):
@@ -3462,15 +4146,22 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
                         missing.remove(bid)
                     if workers == 1:
                         shutil.copyfile(sheet, base)   # the next block sees completed context, through a safe snapshot
+                    completed = True
             if sheet.is_file():
                 pending = missing + (["F1"] if want_frame else [])
                 _fw_json("csa_docx.answer_blocks", "wip-write", sheet, "--card", card_json, "--matrix", matrix,
                          *(["--hosts", hosts_csv] if hosts_csv.is_file() else []),
                          "--failed", ",".join(pending), "--codes", "PARTIAL_BLOCKS")
+            return completed
 
         if workers == 1:                         # local model: do not enqueue work it can only serialise
             for bid in content_ids:
-                merge_result(one(bid))
+                result = one(bid)
+                if not merge_result(result):
+                    failed_bid, rc = result
+                    print(f"{C['r']}Block {failed_bid} did not complete: no valid patch was merged; "
+                          f"stopping before the next block.{C['0']}", file=sys.stderr)
+                    return 2
         else:
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 for result in ex.map(one, content_ids):
@@ -3508,6 +4199,23 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
     except OSError:
         pass
     build()
+    if getattr(a, "print_packet", False):
+        selected_writer_mode = str(getattr(a, "writer_mode", "") or p.get("v2_writer") or "legacy").strip().lower()
+        if local_path(p["work_dir"]).name != "csa-work-v2" or selected_writer_mode != "simple":
+            die("--print-packet requires a V2 project and --writer-mode simple")
+        sys.path.insert(0, str(FRAMEWORK))
+        try:
+            from csa_docx import v2_writer
+            data = json.loads(card_json.read_text(encoding="utf-8"))
+            packet = v2_writer.build_packet(project=str(p.get("label", p.get("key", ""))),
+                                            subsection=str(key), card=data,
+                                            package=data.get("package"),
+                                            answer=_read_text(sheet), errors=_read_text(errs))
+            print(json.dumps(packet, indent=2, ensure_ascii=False))
+        finally:
+            if str(FRAMEWORK) in sys.path:
+                sys.path.remove(str(FRAMEWORK))
+        return 0
     if draft and not getattr(a, "print", False):
         title = json.loads(card_json.read_text(encoding="utf-8")).get("title", "")
         if (Path(docx).parent / ("~$" + Path(docx).name[2:])).exists():
@@ -3520,11 +4228,27 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
     if getattr(a, "print", False):
         route = agent(verb)
         shown = answer_launch_args(p, route, number, card_md, sheet)
+        selected_writer_mode = str(getattr(a, "writer_mode", "") or p.get("v2_writer") or "legacy").strip().lower()
+        if local_path(p["work_dir"]).name == "csa-work-v2" and selected_writer_mode != "legacy":
+            shown.append(f"WRITER_MODE={selected_writer_mode}")
         if getattr(a, "blocks", ""):               # preview the prompt of a focused call (--blocks B1)
             shown = shown + [f"ONLY={str(a.blocks).upper()}"]
         return launch(p, route, shown, a)
     hosts_csv = work / "hosts" / "hosts.csv"
-    fix_max = int(settings().get("answer_fix_rounds", 3) or 3)
+    selected_cli = (getattr(a, "cli", None) or os.environ.get("CSA_CLI") or task_cli(verb)
+                    or settings().get("default_cli", "codex"))
+    selected_profile = answer_profile(selected_cli)
+    fix_max = (selected_profile["fix_rounds"] if selected_profile["name"] != "default"
+               else int(settings().get("answer_fix_rounds", 3) or 3))
+    selected_writer_mode = str(getattr(a, "writer_mode", "") or p.get("v2_writer") or "legacy").strip().lower()
+    if local_path(p["work_dir"]).name == "csa-work-v2" and selected_writer_mode == "simple":
+        # Simple V2 answers still pass through the same blocking validator as
+        # every other answer lane.  One repair round is not enough when the
+        # validator reports independent contract failures (for example,
+        # customer metadata plus missing production coverage).  Honour the
+        # configured answer repair budget so the writer can correct each
+        # blocking class before the answer is refused.
+        fix_max = int(settings().get("answer_fix_rounds", 3) or 3)
     cache = {"status": "NONE", "changed": []}
     wip = {"status": "NONE", "changed": [], "failed": []}
     only_blocks = {b.strip().upper() for b in str(getattr(a, "blocks", "") or "").split(",") if b.strip()}
@@ -3614,13 +4338,52 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
         elif answer([]) != 0:
             return 2
     res2, searched, fixes, resent = check(), False, 0, False
+    # V2 Simple Writer is intentionally write-through.  The validator remains
+    # the source of quality findings, but those findings are feedback for the
+    # next run rather than a second model-repair loop that can prevent a usable
+    # answer from reaching the document.  V1 and V2 legacy retain the strict
+    # acceptance gate below.
+    advisory_v2 = v2_advisory_mode(p, selected_writer_mode)
+    if advisory_v2 and res2.get("status") != "OK":
+        keep_wip(res2)
+        codes = sorted({f["code"] for f in res2.get("findings", []) if f.get("level") == "ERROR"})
+        errs.write_text("Open validation findings from the previous V2 answer run:\n\n" +
+                        "\n".join(f"- {f.get('level')} {f.get('code')} {f.get('question') or ''}: {f.get('message')}"
+                                  for f in res2.get("findings", [])) + "\n", encoding="utf-8")
+        _write_answer_result(cards / f"{key}.RESULT.md", number, "WRITTEN WITH OPEN CHECKS",
+                             res2, fixes, sheet,
+                             "The answer is being written; validation findings are recorded as feedback for the next run. "
+                             + ("Open checks: " + ", ".join(codes) if codes else "Open advisory checks remain."))
+        print(f"{C['y']}V2 advisory validation: {res2.get('errors', 0)} blocking finding(s) recorded; "
+              f"the sheet will not be rendered or written until those findings are fixed.{C['0']}")
+        previous_sheet = sheet.with_suffix(".prev.md")
+        if previous_sheet.is_file():
+            failed_sheet = sheet.with_suffix(".failed.md")
+            try:
+                shutil.copyfile(sheet, failed_sheet)
+                shutil.copyfile(previous_sheet, sheet)
+                print(f"{C['y']}Restored {sheet.name} from the last successful candidate; "
+                      f"the rejected output is retained in {failed_sheet.name}.{C['0']}")
+            except OSError as exc:
+                print(f"{C['y']}Could not restore the last successful answer sheet: {exc}{C['0']}", file=sys.stderr)
+        _record_author_run(p, [number], cards=True, sheet_status=res2.get("status"), search_round=searched,
+                           fix_round=fixes, **timing)
+        if draft:
+            draft_run("FAILED", ", ".join(codes) or "validation findings", "VALIDATING",
+                      answer_blocks_failing(res2) - {"*"}, terminal=True,
+                      model=repair_cli_override or getattr(a, "cli", None) or settings().get("default_cli", ""))
+        die("NOT APPLIED: the V2 answer sheet failed validation; rendering and document writing were blocked. "
+            f"Details: {cards / (key + '.RESULT.md')}")
     previous_signature: tuple[tuple[str, str, str], ...] | None = None
-    while res2.get("status") != "OK":
+    while res2.get("status") != "OK" and not advisory_v2:
         keep_wip(res2)                  # whatever happens next, this sheet is not thrown away
         no_sheet = any(f.get("code") == "NO_SHEET" for f in res2.get("findings", []))
         bad = answer_blocks_failing(res2)
         signature = error_signature(res2)
-        fallback = str(settings().get("answer_repair_cli", "") or "").strip()
+        # A repair must stay on the selected route for V2.  The historical Evo
+        # fallback is an unattended runner and is not appropriate for an
+        # interactive Codex answer run.
+        fallback = "" if work.name == "csa-work-v2" else str(settings().get("answer_repair_cli", "") or "").strip()
         current = (repair_cli_override or getattr(a, "cli", None) or os.environ.get("CSA_CLI") or task_cli(verb)
                    or settings().get("default_cli", "codex"))
         switch_to, stop_repeating = repeated_repair_action(signature, previous_signature, current, fallback,
@@ -3634,10 +4397,19 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
             print(f"{C['r']}The blocking validation result repeated without progress; the framework will not "
                   f"spend another identical model call.{C['0']}", file=sys.stderr)
         previous_signature = signature
+        repair_record = {
+            "model": current,
+            "prompt_version": "answer-contract-v1",
+            "blocks": sorted(bad - {"*"}) if "*" not in bad else ["*"],
+            "validation_signature": [list(item) for item in signature],
+            "called": False,
+        }
+        timing.setdefault("repair_history", []).append(repair_record)
         if no_sheet and not resent:
             resent = True           # the agent wrote nothing: ask once more, without spending a fix round on it
             print(f"{C['y']}The {verb} agent wrote no {sheet.name}; asking once more.{C['0']}")
             rc = answer([])
+            repair_record["called"] = True
         elif res2.get("status") == "NEEDS_SEARCH" and not searched:
             searched = True
             asks = [(q, t) for q, ts in res2.get("searches", {}).items() for t in ts]
@@ -3647,6 +4419,7 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
                              [f"- SEARCH {q}: the results of your Search: line are now in the card's evidence pack for {q}; "
                               f"answer the block from them (or Unknown:) and drop the Search: line" for q in res2.get("searches", {})],
                              "search", "Your searches were run:")
+            repair_record["called"] = True
         elif fixes < fix_max:   # a failing sheet always gets its fix rounds: the time budget only limits the optional passes
             fixes += 1
             lines = error_lines(res2, bad - {"*"} if bad - {"*"} else None)
@@ -3662,13 +4435,27 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
                 print(f"{C['y']}The answer sheet has {res2.get('errors', len(lines))} problem(s); fix round {fixes} of {fix_max} "
                       f"(whole sheet).{C['0']}")
                 rc = answer([f"ERRORS={errs}"], kind=f"fix {fixes}") if sheet.is_file() else answer([])
+                repair_record["called"] = True
             else:
                 print(f"{C['y']}The answer sheet has {res2.get('errors', len(lines))} problem(s) in {', '.join(sorted(bad))}; "
                       f"fix round {fixes} of {fix_max}.{C['0']}")
                 rc = block_round(bad, lines, f"fix {fixes}", "Fix these in the answer sheet:")
+                repair_record["called"] = True
         else:
             for f in res2.get("findings", []):
                 print(f"  {f['level']} {f['code']} {f.get('question') or ''}: {f['message']}", file=sys.stderr)
+            # Never leave a failed model candidate as the live answer sheet when
+            # the previous sheet is known to be the last successful candidate.
+            # The failed output remains available as *.failed.md for diagnosis,
+            # while the next run resumes from the last usable answer.
+            previous_sheet = sheet.with_suffix(".prev.md")
+            if previous_sheet.is_file():
+                try:
+                    shutil.copyfile(previous_sheet, sheet)
+                    print(f"{C['y']}Restored {sheet.name} from the last successful candidate; "
+                          f"the rejected model output remains in {sheet.with_suffix('.failed.md').name}.{C['0']}")
+                except OSError as exc:
+                    print(f"{C['y']}Could not restore the last successful answer sheet: {exc}{C['0']}", file=sys.stderr)
             _record_author_run(p, [number], cards=True, sheet_status=res2.get("status"), search_round=searched, fix_round=fixes, **timing)
             if draft:
                 codes = sorted({f["code"] for f in res2.get("findings", []) if f.get("level") == "ERROR"})
@@ -3718,7 +4505,7 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
             shutil.copyfile(keep_c, sheet)
             print(f"{C['y']}The content repair did not give a better valid sheet; the earlier sheet is kept.{C['0']}")
         keep_c.unlink(missing_ok=True)
-    if errs.is_file():                  # the sheet passes now: an old errors file would only mislead
+    if errs.is_file() and res2.get("status") == "OK":  # keep open checks for the next V2 run
         errs.unlink(missing_ok=True)
     def _record_leads_failure(res_l: dict, lead_blocks: set[str]) -> None:
         """The leads repair failed: the validated base sheet is back, and the run says where it stopped honestly."""
@@ -3798,11 +4585,12 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
                              res2, fixes, sheet, "Every blocking check passes. Document application has not completed.")
         if draft:
             _remember_tables(cards, key, card_json, sheet)
-            _reader_pass(work, cards, key, sheet)
-            _rating_pass(work, cards, key, sheet, card_json)
+            _reader_pass(work, cards, key, sheet, selected_cli)
+            _rating_pass(work, cards, key, sheet, card_json, selected_cli)
         _fw_json("csa_docx.answer_cache", "write", sheet, "--card", card_json, "--matrix", matrix,
                  *(["--hosts", hosts_csv] if hosts_csv.is_file() else []), "--json")
-    _fw_json("csa_docx.fact_store", "add", work, sheet, "--card", card_json)
+    if res2.get("status") == "OK":
+        _fw_json("csa_docx.fact_store", "add", work, sheet, "--card", card_json)
     if getattr(a, "check_answers", False) and not draft:
         # advisory: a second look at whether each block answers its question; never a gate
         chk = cards / f"{key}.check.md"
@@ -3850,8 +4638,11 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
     print(f"{C['b']}{cf.name}: {out['records']} record(s) {out['change_set']}, {out['open']} open question(s).{C['0']}")
     if draft:
         if getattr(a, "no_apply", False):
-            _set_answer_outcome(cards / f"{key}.RESULT.md", number, "READY - NOT APPLIED",
-                                "The answer is validated; --no-apply left it ready for application.")
+            outcome = "READY WITH OPEN CHECKS - NOT APPLIED" if advisory_v2 and res2.get("status") != "OK" else "READY - NOT APPLIED"
+            note = ("The answer was left ready for application; validation findings remain open for the next run."
+                    if advisory_v2 and res2.get("status") != "OK" else
+                    "The answer is validated; --no-apply left it ready for application.")
+            _set_answer_outcome(cards / f"{key}.RESULT.md", number, outcome, note)
             _record_author_run(p, [number], cards=True, sheet_status="OK", search_round=searched, fix_round=fixes,
                                total_s=round(time.time() - started, 1), **timing)
             draft_run("READY", "answer sheet passed; --no-apply left the document unchanged", "READY", terminal=True)
@@ -3867,9 +4658,14 @@ def _author_cards(p: dict, a, draft: bool = False) -> int:
             draft_run("FAILED", f"document write exited {error.code}", "APPLYING", terminal=True)
             raise
         if rc == 0:
-            _set_answer_outcome(cards / f"{key}.RESULT.md", number,
-                                "APPLIED" + (f" WITH {len(warns)} WARNING(S)" if warns else ""),
-                                "Every blocking check passes and document application completed.")
+            open_findings = [f for f in res2.get("findings", []) if f.get("level") in ("ERROR", "WARN")]
+            if advisory_v2 and open_findings:
+                outcome = f"APPLIED WITH {len(open_findings)} OPEN CHECK(S)"
+                note = "Document application completed; validation findings are recorded for the next run."
+            else:
+                outcome = "APPLIED" + (f" WITH {len(warns)} WARNING(S)" if warns else "")
+                note = "Every blocking check passes and document application completed."
+            _set_answer_outcome(cards / f"{key}.RESULT.md", number, outcome, note)
             open_codes = sorted({f["code"] for f in res2.get("findings", []) if f.get("level") == "ERROR"}) if res2.get("status") != "OK" else []
             draft_run("OK", f"{out.get('records', 0)} part(s) written" + (f"; OPEN CHECKS: {', '.join(open_codes)} (see {key}.RESULT.md)" if open_codes else ""),
                       "APPLIED", terminal=True)
@@ -3993,6 +4789,119 @@ def cmd_model(a):
                             str(local_path(p["work_dir"])), "--project", str(p.get("key") or p.get("name") or ""), *extra], cwd=str(FRAMEWORK))
 
 
+def _v2_acceptance(p, work, application_key):
+    """The V2 acceptance gate for one application store (S619). It reads; it never repairs.
+
+    Required checks decide the status: no pending intake file, only V2 open leads, stored scope equal
+    to what a scope rebuild would write now, the owned / application / global views consistent with
+    the projection contract, and graph verification clean. What is true but unfinished (ownership not
+    yet imported, provenance not yet recorded or still ambiguous/unresolved, hosts left unclassified)
+    is listed under `limitations` and never hidden or fixed here."""
+    import sqlite3
+    from csa_docx import v2_cleanup, v2scope
+    from csa_docx.v2repo import Repo
+    import csa_docx.v2repo.graph  # noqa: F401
+    from csa_docx.v2repo import scope as v2_scope
+    checks, limitations = [], []
+
+    def check(name, ok, detail):
+        checks.append({"check": name, "ok": bool(ok), "detail": detail})
+
+    db = work / "csa.sqlite"
+    with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as con:
+        one = lambda sql, *args: con.execute(sql, args).fetchone()[0]
+        stored = {"owned": one("SELECT COUNT(*) FROM application_scope WHERE application_key=? AND membership='owned' "
+                               "AND active=1 AND review_state!='rejected'", application_key),
+                  "active_peers": one("SELECT COUNT(*) FROM application_scope WHERE application_key=? AND membership='peer' "
+                                      "AND active=1 AND review_state!='rejected'", application_key),
+                  "inactive_peers": one("SELECT COUNT(*) FROM application_scope WHERE application_key=? AND membership='peer' "
+                                        "AND active=0", application_key)}
+        pending = one("SELECT COUNT(*) FROM intake_file WHERE status='pending'")
+        failed_rows = con.execute(
+            "SELECT f.record_id, f.rel_path, COALESCE(NULLIF(r.started_at, ''), r.id) "
+            "FROM intake_file f JOIN intake_record r ON r.id=f.record_id WHERE f.status='failed'").fetchall()
+        processed_rows = con.execute(
+            "SELECT f.rel_path, COALESCE(NULLIF(r.started_at, ''), r.id) "
+            "FROM intake_file f JOIN intake_record r ON r.id=f.record_id WHERE f.status='processed'").fetchall()
+        processed_by_path = {}
+        for rel_path, record_order in processed_rows:
+            processed_by_path.setdefault(rel_path, []).append(record_order)
+        failed_superseded = sum(
+            any(processed_order > record_order for processed_order in processed_by_path.get(rel_path, []))
+            for _record_id, rel_path, record_order in failed_rows)
+        failed = len(failed_rows) - failed_superseded
+        other_leads = one("SELECT COUNT(*) FROM lead WHERE state='open' AND searched_scope NOT LIKE 'v2 discovery index:%'")
+        open_leads = one("SELECT COUNT(*) FROM lead WHERE state='open'")
+        legacy_refs = one("SELECT COUNT(*) FROM application_scope WHERE application_key=? AND active=1 "
+                          "AND (source_ref LIKE '%hosts.csv%' OR basis LIKE '%hosts.csv%')", application_key)
+    check("no pending intake files", pending == 0, {"pending": pending, "failed": failed,
+                                                     "failed_superseded": failed_superseded})
+    check("only V2 open leads", other_leads == 0, {"open": open_leads, "not_v2": other_leads})
+    check("no active scope row cites the V1 host register", legacy_refs == 0, {"rows": legacy_refs})
+    if failed:
+        limitations.append(f"{failed} intake file(s) are recorded as failed")
+
+    dry = v2scope.rebuild(p["project_root"], work, application_key, dry_run=True)
+    rebuilt = {"owned": dry.get("owned_count"), "active_peers": dry.get("active_peer_count"),
+               "inactive_peers": dry.get("excluded_peer_count")}
+    check("stored scope equals a scope rebuild from V2 records", dry.get("status") == "DRY-RUN" and rebuilt == stored,
+          {"stored": stored, "rebuild": rebuilt, "source": dry.get("source"), "error": dry.get("error")})
+    if dry.get("status") == "DRY-RUN":
+        if dry["ownership_source"] != "application_ownership":
+            limitations.append("ownership is still read from application_scope owned rows; the next applied "
+                               "csa v2 scope-rebuild imports it into application_ownership")
+        if dry["unclassified_hosts"]:
+            limitations.append(f"{len(dry['unclassified_hosts'])} registered host(s) have no ownership, peer scope row "
+                               f"or relationship: {', '.join(dry['unclassified_hosts'][:10])}")
+
+    repo = Repo(db)
+    try:
+        views = {}
+        try:
+            for view in ("owned", "application", "global"):
+                first = v2_scope.projected_graph(repo, None if view == "global" else application_key, view=view)
+                again = v2_scope.projected_graph(repo, None if view == "global" else application_key, view=view)
+                views[view] = first
+                check(f"{view} view is stable", first == again,
+                      {"nodes": len(first["nodes"]), "edges": len(first["edges"]), "contract": first["contract"]})
+            ids = {view: {n["node_id"] for n in views[view]["nodes"]} for view in views}
+            registered = {f"host/{name}" for (name,) in repo.con.execute("SELECT name FROM host")}
+            scope_ids = views["application"]["scope"]
+            allowed_hosts = set(scope_ids["owned"]) | set(scope_ids["peers"])
+            check("owned view holds exactly the owned hosts",
+                  ids["owned"] == set(scope_ids["owned"]) and len(ids["owned"]) == stored["owned"], {"owned": len(ids["owned"])})
+            check("application view holds the owned hosts and only evidence-backed peer hosts",
+                  ids["owned"] <= ids["application"] and (ids["application"] & registered) == allowed_hosts
+                  and len(scope_ids["peers"]) == stored["active_peers"],
+                  {"hosts": len(ids["application"] & registered), "peers": len(scope_ids["peers"]),
+                   "external_endpoints": len(scope_ids["external"])})
+            check("global view is the complete graph",
+                  views["global"]["nodes"] == repo.graph.nodes() and views["global"]["edges"] == repo.graph.edges()
+                  and (ids["application"] & registered) < (ids["global"] & registered),
+                  {"nodes": len(views["global"]["nodes"]), "edges": len(views["global"]["edges"])})
+            verify_global = repo.graph.verify()
+            verify_app = v2_scope.graph_command(repo, ["verify", "--view", "application"], project_key=application_key)
+            check("graph verification passes", verify_global["status"] == "OK" and verify_app["status"] == "OK",
+                  {"global_issues": len(verify_global["issues"]), "application_issues": len(verify_app.get("issues", []))})
+        except ValueError as exc:
+            check("scoped views are available", False, {"error": str(exc)})
+        recorded = v2_cleanup._provenance_rows(repo.con)
+    finally:
+        repo.close()
+    provenance = v2_cleanup.repair_provenance(work, dry_run=True)
+    summary = {k: provenance[k] for k in ("checked", "canonical", "ambiguous", "unresolved")}
+    summary["recorded_rows"] = len(recorded)
+    if len(recorded) < provenance["checked"]:
+        limitations.append(f"provenance is recorded for {len(recorded)} of {provenance['checked']} active evidence rows; "
+                           "csa v2 cleanup --repair-provenance --commit records the rest")
+    if provenance["ambiguous"] or provenance["unresolved"]:
+        limitations.append(f"{provenance['ambiguous']} active evidence row(s) have an ambiguous source and "
+                           f"{provenance['unresolved']} have none that resolves to an indexed file; they need review")
+    return {"status": "OK" if all(c["ok"] for c in checks) else "FAILED", "project": p["key"],
+            "application_key": application_key, "scope": stored, "provenance": summary, "checks": checks,
+            "limitations": limitations, "source": "csa.sqlite (read-only gate; nothing is repaired)"}
+
+
 def cmd_v2(a):
     """On-demand exports from the active project's csa-work-v2 repository."""
     p = project(a.project)
@@ -4024,9 +4933,107 @@ def cmd_v2(a):
                 out=getattr(a, "out", None), dry_run=True), indent=2))
         return 0
     if a.v2_action == "scope-rebuild":
+        # V2 records only: ownership from application_ownership, proof from flow, service and evidence.
         from csa_docx import v2scope
         return print(json.dumps(v2scope.rebuild(p["project_root"], work, a.application_key,
                                                 dry_run=a.dry_run), indent=2)) or 0
+    if a.v2_action == "classify":
+        from csa_docx.v2repo.evidence_classification import classify_store
+        result = classify_store(work / "csa.sqlite", a.application_key or p["key"],
+                                commit=not getattr(a, "dry_run", False))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    if a.v2_action == "acceptance":
+        result = _v2_acceptance(p, work, a.application_key or p["key"])
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result["status"] == "OK" else 2
+    if a.v2_action == "ownership":
+        import sqlite3
+        from csa_docx.v2repo import Repo
+        if a.add and not a.source_ref:
+            die("csa v2 ownership --add HOST needs --source-ref: ownership is never recorded without a source")
+        repo = Repo(work)
+        try:
+            if a.add:
+                with repo.tx():
+                    repo.application_ownership.add(a.application_key, a.add, a.source_ref, evidence_ids=a.evidence_ids,
+                                                   review_state=a.review_state, by="csa v2 ownership")
+            rows = repo.application_ownership.list(a.application_key)
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2)); return 2
+        finally:
+            repo.close()
+        print(json.dumps({"status": "OK", "application_key": a.application_key, "count": len(rows), "owned": rows},
+                         indent=2, ensure_ascii=False))
+        return 0
+    if a.v2_action == "evidence":
+        from csa_docx.v2repo import Repo
+        action = a.evidence_action
+        results = []
+        if action == "accept" and not a.evidence_ids:
+            print(json.dumps({"status": "ERROR", "project": p["key"], "action": action,
+                              "error": "accept requires at least one --id; verification discovers all proposed rows automatically"},
+                             indent=2, ensure_ascii=False))
+            return 2
+        if action == "verify" and a.evidence_ids == []:
+            print(json.dumps({"status": "ERROR", "project": p["key"], "action": action,
+                              "error": "verify requires at least one --id, or omit --id to verify all proposed rows"},
+                             indent=2, ensure_ascii=False))
+            return 2
+        if action == "verify" and a.evidence_ids is None:
+            repo = Repo(work)
+            try:
+                with repo.tx():
+                    review = repo.evidence.verify_proposed(actor=a.actor, note=a.note)
+                results = [{"evidence_id": item["eid"], "verdict": item["verdict"],
+                            "status": item.get("status"), "review_state": item.get("review_state"),
+                            **({"reason": item["reason"]} if item.get("reason") else {})}
+                           for item in review["results"]]
+            finally:
+                repo.close()
+            output = {"status": "OK" if review["unresolved"] == 0 else "INCOMPLETE",
+                      "project": p["key"], "action": action,
+                      "scope": "all proposed source-backed evidence",
+                      "checked": review["checked"], "verified": review["verified"],
+                      "unresolved": review["unresolved"], "results": results}
+            print(json.dumps(output, indent=2, ensure_ascii=False))
+            return 0 if output["status"] == "OK" else 2
+        for raw_eid in a.evidence_ids:
+            eid = str(raw_eid).strip().upper()
+            if not eid:
+                continue
+            repo = Repo(work)
+            try:
+                with repo.tx():
+                    before = repo.evidence.get(eid)
+                    if action == "verify":
+                        outcome = repo.evidence.verify(eid, actor=a.actor, note=a.note)
+                    else:
+                        repo.evidence.accept(eid, by=a.actor, note=a.note)
+                        outcome = {"verdict": "ACCEPTED", "eid": eid}
+                    after = repo.evidence.get(eid)
+                results.append({"evidence_id": eid, "verdict": outcome.get("verdict"),
+                            "status": after["status"], "review_state": after["review_state"],
+                                "before": {"status": before["status"], "review_state": before["review_state"]},
+                                "after": {"status": after["status"], "review_state": after["review_state"]},
+                                **({"reason": outcome["reason"]} if outcome.get("reason") else {})})
+            except KeyError:
+                with repo.tx():
+                    repo.review_event().append(a.actor, action, "evidence", eid,
+                                               a.note or "evidence ID is not in this project's V2 store")
+                results.append({"evidence_id": eid, "verdict": "NOT_FOUND",
+                                "reason": "evidence ID is not in this project's V2 store",
+                                "status": None, "review_state": None})
+            except Exception as exc:
+                results.append({"evidence_id": eid, "verdict": "ERROR", "reason": str(exc)})
+            finally:
+                repo.close()
+        ok_verdicts = {"SOURCE_OK", "ACCEPTED"}
+        failed = [r for r in results if r.get("verdict") not in ok_verdicts]
+        output = {"status": "OK" if results and not failed else "ERROR",
+                  "project": p["key"], "action": action, "results": results}
+        print(json.dumps(output, indent=2, ensure_ascii=False))
+        return 0 if output["status"] == "OK" else 2
     argv = ["--v2-dir", str(work), a.v2_action]
     if a.v2_action == "export":
         argv += ["--table", a.table, "--out", a.out]
@@ -4111,6 +5118,9 @@ def cmd_stale(a):
         sys.path.insert(0, str(FRAMEWORK))
         from csa_docx import v2_ingest
         from csa_docx.v2repo import Repo
+        route = v2_route(p, "stale")
+        if route.get("status") == "BLOCKED":
+            die(route.get("message", "the V2 store cannot be read"))
         work = local_path(p["work_dir"])
         repo = Repo(work)
         try:
@@ -4124,7 +5134,7 @@ def cmd_stale(a):
         out = work / "draft" / "stale.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({"checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                   "sections": rows}, indent=1), encoding="utf-8")
+                                   "route": route["route"], "sections": rows}, indent=1), encoding="utf-8")
         for row in rows:
             print(f"  {row['key']:<8} {C['y']}stale{C['0']} ({', '.join(row['changed'])})")
         print(f"{len(rows)} answered subsection(s) need a new answer" if rows else
@@ -4154,6 +5164,9 @@ def cmd_gap_check(a):
     if local_path(p["work_dir"]).name == "csa-work-v2":
         sys.path.insert(0, str(FRAMEWORK))
         from csa_docx import v2_gap
+        route = v2_route(p, "gap-check")
+        if route.get("status") == "BLOCKED":
+            die(route.get("message", "the V2 store cannot be read"))
         section_key = ""
         if a.section:
             section_key = a.section if re.fullmatch(r"[A-Z][A-Z0-9_]*", a.section) else None
@@ -4163,6 +5176,7 @@ def cmd_gap_check(a):
                     die(resolved.get("message", f"cannot resolve '{a.section}'"))
                 section_key = resolved["key"]
         record = v2_gap.run(local_path(p["work_dir"]), section_key)
+        record.setdefault("route", route["route"])
         if a.json:
             print(json.dumps(record, indent=1, ensure_ascii=False))
         else:
@@ -4278,6 +5292,9 @@ def cmd_resolve_gaps(a):
     if local_path(p["work_dir"]).name == "csa-work-v2":
         sys.path.insert(0, str(FRAMEWORK))
         from csa_docx import v2_gap
+        route = v2_route(p, "resolve-gaps")
+        if route.get("status") == "BLOCKED":
+            die(route.get("message", "the V2 store cannot be read"))
         work = local_path(p["work_dir"])
         record_path = work / "intake" / "gap-check-latest.json"
         if getattr(a, "latest", False):
@@ -4287,6 +5304,7 @@ def cmd_resolve_gaps(a):
         else:
             record = v2_gap.run(work, getattr(a, "section", None))
         result = v2_gap.settle(work, record, actor="csa resolve-gaps")
+        result.setdefault("route", route["route"])
         if result.get("status") != "OK":
             print(json.dumps(result, indent=2), file=sys.stderr)
             return 1
@@ -4381,6 +5399,340 @@ def cmd_refresh_draft(a):
     return 1 if failed else 0
 
 
+def cmd_improve(a):
+    """Build or validate one bounded improvement proposal without using the Draft answer path."""
+    p = project(a.project); banner(p)
+    if project_stage(p) != "draft":
+        die("csa improve currently supports the draft lane only; V1 integration is a separate story")
+    target = resolve_target(p, a.section)
+    if target.get("status") != "OK":
+        die(target.get("message", "cannot resolve the section"))
+    docx = working_docx(p)
+    if not docx:
+        die("no working DOCX; Improve requires an existing document answer")
+    work = local_path(p["work_dir"])
+    sys.path.insert(0, str(FRAMEWORK))
+    from csa_docx import improve_context, improve_lane, improve_state, section_card, doc_spec, spec_cli
+    root = improve_state.improve_root(work)
+    key = target["key"]
+    section_dir = root / key
+    context_path = section_dir / "context.json"
+    proposal_path = section_dir / "proposal.json"
+    if a.action == "discard":
+        proposal_path.unlink(missing_ok=True)
+        latest = improve_state.latest_run(root, key)
+        if latest:
+            latest = dict(latest); latest["status"] = "discarded"; improve_state.write_run(root, latest)
+        result = {"status": "OK", "action": "discard", "section": key}
+        print(json.dumps(result, indent=2) if a.json else f"Discarded pending Improve proposal for {key}.")
+        return 0
+    # Improve must see the same rating diagnostics shown by Draft answers and
+    # the evidence already cited by the answer sheet.  A legacy context may
+    # exist without either, so enrich it on every run rather than treating the
+    # presence of context.json as proof that it is complete.
+    rating_summary = None
+    try:
+        from csa_docx import improve_apply, evidence_live
+        rating_summary = improve_apply.rating_summary(work, key, docx)
+    except (ImportError, OSError, ValueError):
+        rating_summary = None
+    cited_ids: set[str] = set()
+    answer_sheet = work / "cards" / f"{key}.answer.md"
+    if answer_sheet.is_file():
+        cited_ids = {value.upper() for value in re.findall(r"\bE-\d+\b", answer_sheet.read_text(encoding="utf-8", errors="replace"))}
+    evidence_rows: list[dict] = []
+    matrix = work / "evidence-matrix.csv"
+    if cited_ids:
+        try:
+            evidence_rows = [row for row in evidence_live.get_verified_evidence(matrix)
+                             if str(row.get("evidence_id") or "").upper() in cited_ids]
+        except (OSError, ValueError):
+            evidence_rows = []
+    # Improve must inspect the complete live subsection pack, not only the IDs
+    # that happened to survive in the existing answer.  Rebuild the same card
+    # used by the answer lane so question routing, frame findings, carried facts
+    # and current evidence share one boundary.
+    subsection_data: dict = {}
+    reader_review = ""
+    review_path = work / "cards" / f"{key}.review.md"
+    if review_path.is_file():
+        reader_review = review_path.read_text(encoding="utf-8", errors="replace")[:12000]
+    try:
+        live_spec = spec_cli.load(docx, None, work)
+        live_node = doc_spec.resolve(live_spec, target.get("number") or key)
+        live_card = section_card.card(live_node, live_spec, local_path(p["project_root"]), evidence=True,
+                                      exclude=((legacy_docx(p).name,) if legacy_docx(p) else ()))
+        all_verified = evidence_live.get_verified_evidence(matrix)
+        subsection_data = improve_context.collect_subsection_data(live_card, all_verified)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        # Keep Improve usable for legacy/partially indexed projects; the
+        # existing cited-evidence context remains a safe fallback.
+        subsection_data = {}
+    if not context_path.is_file():
+        # The state directory uses the stable key, while the DOCX extractor uses
+        # the visible heading number (for example TIME -> 3.4).
+        context = improve_context.build_context(target.get("number") or key, docx, section_title=target.get("title"),
+                                                rating=str((rating_summary or {}).get("latest") or "") or None,
+                                                rating_summary=rating_summary,
+                                                supporting_evidence=sorted(cited_ids),
+                                                related_evidence=evidence_rows,
+                                                subsection_data=subsection_data,
+                                                reader_review=reader_review)
+        section_dir.mkdir(parents=True, exist_ok=True)
+        context_path.write_text(json.dumps(context, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        run = improve_state.new_run(key, context_hash=hashlib.sha256(context_path.read_bytes()).hexdigest(),
+                                    base_document_hash=context["document_hash"])
+        run["status"] = "context_built"
+        improve_state.write_run(root, run)
+    else:
+        context = json.loads(context_path.read_text(encoding="utf-8"))
+    context["rating"] = str((rating_summary or {}).get("latest") or context.get("rating") or "") or None
+    context["base_document_hash"] = context.get("document_hash") or context.get("base_document_hash")
+    context["rating_summary"] = rating_summary or context.get("rating_summary") or {}
+    # Refresh stable recommendation IDs even when a legacy context.json is
+    # reused.  Without this, the model would still receive unstructured rating
+    # prose on the next Improve run and could omit recommendations silently.
+    context["rating_recommendations"] = improve_context.rating_recommendations(context["rating_summary"])
+    if cited_ids:
+        context["supporting_evidence_ids"] = sorted(cited_ids)
+        context["related_evidence"] = evidence_rows
+    if subsection_data:
+        context["subsection_data"] = subsection_data
+    context["reader_review"] = reader_review
+    rating_findings = [
+        {"id": f"rating:{block}", "source": "rating", "block": block, "reason": reason,
+         "improve": (rating_summary.get("improve") or {}).get(block, [])}
+        for block, reason in (rating_summary or {}).get("reasons", {}).items()
+    ]
+    if reader_review:
+        improvement_findings = rating_findings + [
+            {"id": "reader:claims-beyond-evidence", "source": "reader", "reason": "Claims that go beyond the cited facts"},
+            {"id": "reader:story-coverage", "source": "reader", "reason": "Stories that do not fully answer their questions"},
+        ]
+    else:
+        improvement_findings = rating_findings
+    context["improvement_findings"] = improvement_findings
+    # An explicit QUESTION/Unknown in the current subsection is a search
+    # request, not a reason to stop. Search the matrix and discovery index once
+    # per gap. Verified answer/related rows enter the citeable pack; index hits
+    # remain leads until the evidence investigator source-checks them.
+    gap_searches = []
+    if subsection_data:
+        try:
+            from csa_docx import gap_lookup, evidence_live
+            questions = improve_context.extract_improvement_searches(
+                context.get("answer_text", ""), reader_review, rating_summary,
+                rating_limit=max(24, len(improve_context.rating_recommendations(rating_summary))))
+            old_questions = context.get("open_questions") or []
+            questions += [q for q in old_questions if q not in questions]
+            excluded = (legacy_docx(p).name,) if legacy_docx(p) else ()
+            # Keep ordinary gaps bounded, but do not silently drop rating
+            # recommendations before their evidence has been searched.
+            max_searches = 8 + len(improve_context.rating_recommendations(rating_summary))
+            for n, question in enumerate(questions[:max_searches], 1):
+                result = gap_lookup.lookup_gap(local_path(p["project_root"]),
+                                               f"DR-{key}-IMPROVE-{n}", question,
+                                               exclude=excluded)
+                gap_searches.append({"question": question, **result})
+            if gap_searches:
+                subsection_data["gap_searches"] = gap_searches
+                verified_by_id = {str(row.get("evidence_id") or "").upper(): row
+                                  for row in evidence_live.get_verified_evidence(matrix)}
+                new_ids = []
+                for result in gap_searches:
+                    for evidence_id in result.get("answer_evidence_ids", []) + result.get("related_evidence_ids", []):
+                        eid = str(evidence_id).upper()
+                        if eid in verified_by_id and eid not in subsection_data.get("available_evidence_ids", []):
+                            subsection_data.setdefault("available_evidence", []).append(verified_by_id[eid])
+                            subsection_data.setdefault("available_evidence_ids", []).append(eid)
+                            new_ids.append(eid)
+                subsection_data["gap_verified_evidence_ids"] = sorted(set(new_ids))
+        except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            subsection_data["gap_searches"] = [{"status": "INCOMPLETE", "error": str(exc)}]
+    if rating_summary:
+        context["rating_findings"] = rating_findings
+    section_dir.mkdir(parents=True, exist_ok=True)
+    context_path.write_text(json.dumps(context, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if a.action == "check":
+        if not proposal_path.is_file():
+            die(f"no pending Improve proposal for {key}")
+        proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
+        result = improve_lane.check(proposal, context)
+        print(json.dumps(result, indent=2) if a.json else ("Proposal is valid." if result["valid"] else "\n".join(result["errors"])))
+        return 0 if result["valid"] else 1
+    if a.action == "apply":
+        die("Improve apply is not available until the explicit draft-apply story is implemented")
+    if a.proposal:
+        source = Path(a.proposal).expanduser()
+        if not source.is_file():
+            die(f"proposal file not found: {source}")
+        proposal_path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+        result = improve_lane.check(json.loads(proposal_path.read_text(encoding="utf-8")), context)
+        if not result["valid"]:
+            die("proposal failed Improve validation: " + "; ".join(result["errors"]))
+        print(json.dumps({"status": "OK", "proposal": str(proposal_path), "section": key}, indent=2))
+        return 0
+    run_args = [key, f"CONTEXT={context_path}", f"PROPOSAL={proposal_path}", "OUTPUT_MODE=PROPOSAL_JSON"]
+    agent_args = argparse.Namespace(**vars(a), args=run_args, verb="improve")
+    rc = launch(p, agent("improve"), run_args, agent_args)
+    if getattr(a, "print", False):
+        return rc
+    if rc != 0:
+        latest = improve_state.latest_run(root, key)
+        if latest:
+            latest = dict(latest); latest["status"] = "failed"; latest["error"] = f"agent exit {rc}"; improve_state.write_run(root, latest)
+        return rc
+    if not proposal_path.is_file():
+        last_message = getattr(_TL, "last", None)
+        if last_message and Path(last_message).is_file():
+            raw = Path(last_message).read_text(encoding="utf-8", errors="replace").strip()
+            start, end = raw.find("{"), raw.rfind("}")
+            if start >= 0 and end > start:
+                try:
+                    proposal_path.parent.mkdir(parents=True, exist_ok=True)
+                    proposal_path.write_text(json.dumps(json.loads(raw[start:end + 1]), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+    if not proposal_path.is_file():
+        die(f"Improve agent completed without writing {proposal_path}")
+    proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
+    result = improve_lane.check(proposal, context)
+    latest = improve_state.latest_run(root, key)
+    if latest:
+        latest = dict(latest); latest["status"] = "proposed" if result["valid"] else "failed"
+        latest["cli"] = getattr(a, "cli", None) or settings().get("default_cli", "evo")
+        latest["proposal_hash"] = hashlib.sha256(proposal_path.read_bytes()).hexdigest()
+        latest["error"] = None if result["valid"] else "; ".join(result["errors"])
+        improve_state.write_run(root, latest)
+    if not result["valid"]:
+        die("Improve agent returned an invalid proposal: " + "; ".join(result["errors"]))
+    print(json.dumps({"status": "OK", "section": key, "proposal": str(proposal_path)}, indent=2) if a.json else f"Improve proposal ready: {proposal_path}")
+    return 0
+
+
+def cmd_import_answers(a):
+    """Reconstruct Draft/Improve state from the current answered DOCX."""
+    p = project(a.project); banner(p)
+    docx = working_docx(p)
+    if not docx:
+        die("no working document; import-answers requires an existing answered DOCX")
+    work = local_path(p["work_dir"])
+    sys.path.insert(0, str(FRAMEWORK))
+    from csa_docx import answered_import, doc_spec, section_card, spec_cli
+    spec = json.loads(spec_call(p, "--json", "status").stdout or "{}")
+    nodes = [n for n in spec.get("nodes", []) if n.get("key") and n.get("kind") not in {"container", "reference", "controlled", "empty"}]
+    if a.section:
+        target = resolve_target(p, a.section)
+        if target.get("status") != "OK":
+            die(target.get("message", "cannot resolve the section"))
+        nodes = [n for n in nodes if n.get("key") == target.get("key") or n.get("number") == target.get("number")]
+    results = []
+    cards = work / "cards"
+    source_change = getattr(a, "on_source_change", "block")
+    rating_cli = str(settings().get("answer_rating_cli", "claude") or "claude")
+    rating_template = resolve_model_template(settings().get(f"{rating_cli}_headless"))
+    if getattr(a, "force_source_change", False):
+        source_change = "reimport"
+
+    def existing_record(key):
+        path = cards / f"{key}.IMPORT.json"
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, TypeError, ValueError):
+            return {}
+
+    def artifacts(key):
+        return [
+            str(cards / f"{key}.json"),
+            str(cards / f"{key}.answer.md"),
+            str(cards / f"{key}.manifest.json"),
+            str(cards / f"{key}.IMPORT.json"),
+            str(cards / f"{key}.RESULT.md"),
+            str(work / "runs.json"),
+            str(work / "improve" / key / "context.json"),
+        ]
+
+    for node in nodes:
+        key = str(node["key"])
+        # Always rebuild the card from the live specification and current evidence.
+        # An imported answer must not reuse a stale question-only card produced by
+        # an earlier answered-document import.
+        live_spec = spec_cli.load(docx, None, work)
+        live_node = doc_spec.resolve(live_spec, node.get("number") or key)
+        if not live_node:
+            results.append({"outcome": "AMBIGUOUS", "state": "not-answered", "section_key": key,
+                            "provenance": {}, "rating": {"assessment_status": "unresolved"},
+                            "warnings": [], "unmappable": [], "open_questions": [],
+                            "eligible_for_improve": False, "message": "section is not in the live document specification"})
+            continue
+        card = section_card.card(live_node, live_spec, local_path(p["project_root"]), evidence=True)
+        prior = existing_record(key)
+        recorded_hash = (prior.get("provenance") or {}).get("source_document_hash")
+        outcome = answered_import.source_outcome(docx, recorded_hash=recorded_hash)
+        prior_provenance = prior.get("provenance") or {}
+        prior_rating = prior.get("rating") or {}
+        preview = {
+            "section_key": key, "number": node.get("number"), "title": node.get("title"),
+            "source": str(docx), "source_document_hash": answered_import.document_hash(docx),
+            "recorded_source_document_hash": recorded_hash,
+            "source_outcome": outcome.value,
+            "expected_artifacts": artifacts(key),
+            "provenance": {"source": "working-document", "label": "document-imported baseline",
+                           "source_document_hash": answered_import.document_hash(docx),
+                           "answer_sheet_hash": prior_provenance.get("answer_sheet_hash")},
+            "rating": {"assessment_status": prior_rating.get("assessment_status", "unresolved"),
+                       "quality_status": prior_rating.get("quality_status", "pending"),
+                       "quality_score": prior_rating.get("quality_score")},
+            "warnings": ["Imported document content requires evidence revalidation."],
+            "blockers": [],
+        }
+        if outcome is answered_import.ImportOutcome.MISSING:
+            preview["blockers"].append("working document is missing")
+        elif outcome is answered_import.ImportOutcome.SOURCE_CHANGED and source_change == "block":
+            preview["blockers"].append("working document changed since the previous import; explicit reimport is required")
+        elif outcome is answered_import.ImportOutcome.UNCHANGED:
+            preview["warnings"] = []
+        if a.dry_run:
+            results.append(preview)
+            continue
+        try:
+            if preview["blockers"]:
+                result = answered_import.ImportResult(
+                    answered_import.ImportOutcome.SOURCE_CHANGED
+                    if outcome is answered_import.ImportOutcome.SOURCE_CHANGED
+                    else outcome,
+                    answered_import.ImportState.STALE
+                    if outcome is answered_import.ImportOutcome.SOURCE_CHANGED
+                    else answered_import.ImportState.NOT_ANSWERED,
+                    key, message="; ".join(preview["blockers"]))
+            else:
+                result = answered_import.import_state(
+                    work, card, docx,
+                    recorded_hash=recorded_hash if source_change == "block" else None,
+                    rating_template=rating_template)
+            results.append({
+                "outcome": result.outcome.value, "state": result.state.value,
+                "section_key": key, "provenance": result.provenance.__dict__,
+                "rating": result.rating.__dict__, "warnings": list(result.warnings),
+                "unmappable": list(result.unmappable), "open_questions": list(result.open_questions),
+                "eligible_for_improve": result.eligible_for_improve, "message": result.message,
+            })
+        except Exception as exc:
+            results.append({"outcome": "BLOCKED", "state": "not-answered", "section_key": key,
+                            "provenance": {}, "rating": {"assessment_status": "unresolved"},
+                            "warnings": [], "unmappable": [], "open_questions": [],
+                            "eligible_for_improve": False, "message": str(exc)})
+    failed = [r for r in results if r.get("outcome") in {"BLOCKED", "MISSING", "AMBIGUOUS", "SOURCE_CHANGED", "PARTIAL"}]
+    status = "DRY_RUN" if a.dry_run else ("PARTIAL" if failed else "OK")
+    payload = {"status": status, "project": p["key"], "source": str(docx),
+               "source_change_policy": source_change, "resume": bool(getattr(a, "resume", False)),
+               "sections": results}
+    print(json.dumps(payload, indent=2) if a.json else
+          f"{'Would inspect' if a.dry_run else 'Imported'} {len(results)} section(s)"
+          + (f"; {len(failed)} need attention." if failed else "."))
+    return 0 if not failed else 1
+
+
 def cmd_shared(a):
     """Estate view: the enterprise DNS and time servers this project's hosts share with other projects of its
     estate (`estate:` in PROJECTS.yaml). build | list | show SERVER."""
@@ -4453,15 +5805,36 @@ def _ingest_v2(p: dict, work: Path, a) -> int:
     sources = [local_path(p["default_source_set"])] if p.get("default_source_set") else None
     if sources:
         sources += [local_path(x.strip()) for x in str(p.get("index_extra_sources") or "").split(";") if x.strip()]
+    exclude_patterns = [x.strip() for x in str(p.get("source_exclude_patterns") or "").split(";") if x.strip()]
 
     def say(n, name, line):
         print(f"{C['b']}{n}/6 {name}{C['0']}")
         print(line, flush=True)
 
+    route = v2_route(p, "ingest")
+    if route.get("status") == "BLOCKED":
+        die(route.get("message", "the V2 store cannot be read"))
     try:
-        s = v2_ingest.run_ingest(local_path(p["project_root"]), work, rebuild=a.rebuild, sources=sources, log=say)
+        s = v2_ingest.run_ingest(local_path(p["project_root"]), work, rebuild=a.rebuild,
+                                 sources=sources, log=say, exclude_patterns=exclude_patterns)
     except FileNotFoundError as e:
         die(str(e))
+    s["route"] = route["route"]
+    from csa_docx.v2repo import Repo
+    repo = Repo(work)
+    try:
+        with repo.tx():
+            review = repo.evidence.verify_proposed(actor="csa-ingest")
+    finally:
+        repo.close()
+    s["evidence_verified"] = review["verified"]
+    s["evidence_unresolved"] = review["unresolved"]
+    print(f"Evidence verification: {review['verified']} promoted; {review['unresolved']} unresolved or not checkable")
+    from csa_docx.v2repo.evidence_classification import classify_store
+    classification = classify_store(work / "csa.sqlite", p["key"], commit=True)
+    s["evidence_classification"] = classification
+    print(f"Evidence classification: {classification['classified']} rows; "
+          f"{classification['environments'].get('production', 0)} production")
     if s["pending_intake_files"]:
         print(f"{C['y']}{s['pending_intake_files']} new or changed document(s) are indexed but not yet recorded as evidence. "
               f"Run `csa -p {p['key']} intake` before relying on the stale-section result.{C['0']}")
@@ -4573,6 +5946,10 @@ def cmd_agent(a):
         return cmd_intake_files(p, a)
     if a.verb in SECTION_VERBS and a.args and "=" not in a.args[0] and not re.fullmatch(r"\d+(\.\d+)*", a.args[0]):
         a.args = [section_arg(p, a.args[0])] + a.args[1:]
+    if a.verb in ("answer", "draft") and local_path(p["work_dir"]).name == "csa-work-v2":
+        route = v2_route(p, "answer" if a.verb == "answer" else "draft")
+        if route.get("status") == "BLOCKED":
+            die(route.get("message", "the V2 store cannot be read"))
     if (((a.verb in ("author", "answer") and project_stage(p) == "draft") or a.verb == "draft")
             and not getattr(a, "legacy", False) and a.args and not any(x.upper().startswith(("CARD=", "SHEET=", "MODE=", "EDIT_MODE=")) for x in a.args)):
         if not working_docx(p):
@@ -4652,7 +6029,9 @@ def _intake_report(folder: Path, record: dict, jobs: list[dict]) -> None:
 
 
 def cmd_intake_files(p: dict, a) -> int:
-    """Run pending intake files in batches (v2_intake.MAX_FILES per model session); checkpoints live in intake_file."""
+    """Run pending intake files in batches; ``--interactive`` retains the chosen CLI session."""
+    if getattr(a, "interactive", False) and getattr(a, "headless", False):
+        die("choose either --interactive or --headless for intake, not both")
     folder = local_path(p["work_dir"]) / "intake"
     latest = folder / "latest.json"
     v2_project = local_path(p["work_dir"]).name == "csa-work-v2"
@@ -4682,7 +6061,10 @@ def cmd_intake_files(p: dict, a) -> int:
             args = [f"INTAKE={record['id']}", "MODE=INTAKE", f"FILE={job['rel_path']}",
                     f"FILE_REPORT={report}", f"FILE_SHA256={digest}"]
             worker = copy.copy(a)
-            worker.headless = True
+            # Intake normally isolates each source in a finite headless call.  An
+            # explicit interactive run is useful when the operator needs to work
+            # with the selected CLI directly; retain its terminal and session.
+            worker.headless = not getattr(a, "interactive", False)
             rc = launch(p, agent("intake"), args, worker)
             if rc != 0 or not report.is_file():
                 print(f"intake stopped at {job['rel_path']}; it stays pending", file=sys.stderr)
@@ -4700,9 +6082,13 @@ def cmd_intake_files(p: dict, a) -> int:
     if not (v2_dir / "csa.sqlite").is_file():
         die(f"no {v2_dir / 'csa.sqlite'}; migrate the project to csa-work-v2 first")
     r = Repo(v2_dir)
+    quote_index = None
     try:
         todo: dict[str, list[str]] = {}
-        retry_failed = "RETRY_FAILED=1" in getattr(a, "args", [])
+        # V2 retries recorded failures on the next normal run; RETRY_FAILED=1 remains
+        # accepted for explicit callers and RETRY_FAILED=0 is available for diagnostics.
+        retry_failed = v2_project and "RETRY_FAILED=0" not in getattr(a, "args", [])
+        retry_failed = retry_failed or "RETRY_FAILED=1" in getattr(a, "args", [])
         intake_jobs = r.intake.pending()
         if retry_failed:
             intake_jobs.extend({"record_id": row[0], "rel_path": row[1]}
@@ -4722,30 +6108,59 @@ def cmd_intake_files(p: dict, a) -> int:
             batch_files = max(1, int(batch_override)) if batch_override else None
         except ValueError:
             die("BATCH_FILES must be a positive integer")
+        # The source index is immutable during an intake run. Build it once and reuse it
+        # for every file; graph refresh and proposed-evidence verification are deferred
+        # until all pending files have been handled.
+        quote_index = v2_intake._quote_index(r)
+        folder.mkdir(parents=True, exist_ok=True)
+        metrics_path = folder / "intake-metrics.jsonl"
         for record_id, paths in todo.items():
-            for group in v2_intake.batches(paths, max_files=batch_files or v2_intake.MAX_FILES):
+            adaptive = batch_files is None
+            for group in v2_intake.batches(paths, max_files=batch_files or v2_intake.MAX_FILES,
+                                           repo=r, adaptive=adaptive):
                 payload = v2_intake.build_batch(record_id, group, len(group), repo=r)
                 stamp = f"{os.getpid()}-{time.time_ns()}"
                 batch_file, out_file = tmp / f"intake-batch-{stamp}.json", tmp / f"intake-batch-{stamp}.out.json"
                 batch_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
                 print(f"intake {done + 1}-{done + len(group)}/{total}: {len(group)} file(s)", flush=True)
                 worker = copy.copy(a)
-                worker.headless = True  # each batch starts with an empty model context
+                # Preserve the historical isolated-batch default unless the
+                # caller explicitly asks to work in an interactive CLI session.
+                worker.headless = not getattr(a, "interactive", False)
                 args = [f"INTAKE={record_id}", "MODE=INTAKE", f"BATCH={batch_file}", f"BATCH_OUTPUT={out_file}"]
-                rc = launch(p, agent("intake"), args, worker)
+                deterministic = v2_intake.deterministic_batch(group, repo=r)
+                if deterministic:
+                    out_file.write_text(json.dumps({"files": deterministic}), encoding="utf-8")
+                    rc = 0
+                    model_seconds = 0.0
+                    print(f"intake deterministic: {len(group)} path sidecar(s), no model call", flush=True)
+                else:
+                    model_started = time.monotonic()
+                    rc = launch(p, agent("intake"), args, worker)
+                    model_seconds = round(time.monotonic() - model_started, 3)
                 if getattr(a, "print", False):
                     return rc
                 if rc or not out_file.is_file():
                     print(f"intake stopped at a batch of {len(group)} file(s); they stay pending", file=sys.stderr)
                     return rc or 1
+                apply_started = time.monotonic()
                 summary = v2_intake.apply_batch(record_id, out_file.read_text(encoding="utf-8"), repo=r,
-                                       rel_paths=group)
+                                       rel_paths=group, quote_index=quote_index, refresh_graph=False)
+                apply_seconds = round(time.monotonic() - apply_started, 3)
                 print(f"intake batch: {summary['files_ok']} ok, {summary['files_failed']} failed, "
                       f"{summary['rows_added']} row(s) added, {summary['rows_rejected']} rejected", flush=True)
                 for item in summary["rejected"]:
                     print(f"  rejected: {item['rel_path']}: {item['reason']}", file=sys.stderr)
                 for rel, err in summary["errors"].items():
                     print(f"  failed: {rel}: {err}", file=sys.stderr)
+                with metrics_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"record_id": record_id, "files": group,
+                                         "mode": "deterministic" if deterministic else "model",
+                                         "model_seconds": model_seconds, "apply_seconds": apply_seconds,
+                                         "files_ok": summary["files_ok"], "files_failed": summary["files_failed"],
+                                         "rows_added": summary["rows_added"],
+                                         "rows_rejected": summary["rows_rejected"]}, ensure_ascii=False) + "\n")
+                print(f"  timing: model {model_seconds:.1f}s; apply {apply_seconds:.1f}s", flush=True)
                 batch_file.unlink(missing_ok=True)
                 out_file.unlink(missing_ok=True)
                 done += len(group)
@@ -4755,8 +6170,23 @@ def cmd_intake_files(p: dict, a) -> int:
         if left:
             print(f"intake is incomplete: {len(left)} source(s) still pending", file=sys.stderr)
             return 1
+        with r.tx():
+            graph = r.graph.refresh(actor="csa-intake")
+            source_index = r.evidence._source_index()
+            review = r.evidence.verify_proposed(actor="csa-intake", source_index=source_index)
+        print(f"intake finalisation: {graph['graph_node']} graph node(s), "
+              f"{graph['graph_edge']} graph edge(s)", flush=True)
+        print(f"automatic evidence verification: {review['verified']} promoted; "
+              f"{review['unresolved']} unresolved or not checkable", flush=True)
+        from csa_docx.v2repo.evidence_classification import classify_store
+        application_key = p["key"]
+        classification = classify_store(v2_dir / "csa.sqlite", application_key, commit=True)
+        print(f"evidence classification: {classification['classified']} rows; "
+              f"{classification['environments'].get('production', 0)} production", flush=True)
         return 0
     finally:
+        if quote_index is not None:
+            quote_index.close()
         r.close()
 
 
@@ -6011,8 +7441,12 @@ def cmd_convert(a):
               f"{m['low_confidence']} low confidence; {res['parked']} parked, {res['figures']} figures")
         if m.get("missing_targets"):
             print(f"  missing template destinations: {', '.join(m['missing_targets'])}", file=sys.stderr)
-        print(f"  map report: {work / 'legacy' / 'map-report.md'}")
-        print(f"  overrides:  {work / 'legacy' / 'legacy-map.csv'}  (checked before the defaults)")
+        # The move compatibility lane is owned by csa-work/, even when the
+        # project also has a csa-work-v2 store.  Report the path that move.py
+        # actually wrote so users do not follow a non-existent V2 path.
+        legacy_work = local_path(p["project_root"]) / "csa-work" / "legacy"
+        print(f"  map report: {legacy_work / 'map-report.md'}")
+        print(f"  overrides:  {legacy_work / 'legacy-map.csv'}  (checked before the defaults)")
         return 0
     if a.map is not None:
         report = work / "legacy" / "map-report.md"
@@ -6069,6 +7503,16 @@ MOVE_STAGES = ("brief", "write", "insert", "record")
 MOVE_GENERATED = ("7", "5.1", "8")          # no writer agent: generated from the map or the open items
 
 
+def _move_work(p: dict) -> Path:
+    """Compatibility workspace owned by csa move/convert.
+
+    V2 projects can still have a legacy migration lane, but move.py deliberately
+    stores that lane under the project root's csa-work/ tree.  Do not derive this
+    path from the selected csa-work-v2 store.
+    """
+    return local_path(p["project_root"]) / "csa-work"
+
+
 def _move_call(p: dict, ld: Path, target: str, stage: str | None = None) -> dict:
     return _fw_module_call("move", "move", target, workspace=_ws(p), legacy_docx=str(ld), stage=stage, project=p)
 
@@ -6085,13 +7529,17 @@ def _move_generate(p: dict, ld: Path, target: str) -> dict:
 
 def _move_place(p: dict, a, name: str) -> int:
     """Insert one section file as plain text (same checks as `csa place`)."""
-    return cmd_place(argparse.Namespace(project=a.project, targets=[name], system_name=None, prepared_for=None,
+    candidate = Path(name)
+    if not candidate.is_absolute():
+        candidate = _move_work(p) / "sections" / name
+    target = str(candidate) if candidate.is_file() else name
+    return cmd_place(argparse.Namespace(project=a.project, targets=[target], system_name=None, prepared_for=None,
                                         prepared_by=None, doc_version=None, status=None,
                                         keep_open=getattr(a, "keep_open", False), plain=True))
 
 
 def _move_print(p: dict, target: str) -> int:
-    work = local_path(p["work_dir"])
+    work = _move_work(p)
     brief = work / "move" / target / "brief.md"
     print(f"{C['b']}csa move {target}{C['0']}  (plan only; nothing is run or written)")
     if target in MOVE_GENERATED:
@@ -6114,7 +7562,7 @@ def _move_run(p: dict, a, ld: Path, target: str, stage: str | None) -> int:
     if stage is not None and stage not in MOVE_STAGES:
         die(f"unknown stage {stage!r}; use one of {', '.join(MOVE_STAGES)}")
     wanted = MOVE_STAGES if stage is None else (stage,)
-    work = local_path(p["work_dir"])
+    work = _move_work(p)
 
     if target in MOVE_GENERATED:
         res = _move_generate(p, ld, target) if "write" in wanted else {"status": "OK"}
@@ -6183,7 +7631,7 @@ def _move_run(p: dict, a, ld: Path, target: str, stage: str | None) -> int:
 
 
 def _move_all(p: dict, a, ld: Path) -> int:
-    work = local_path(p["work_dir"])
+    work = _move_work(p)
     targets = _fw_module_call("move", "order", _ws(p), project=p)
     if not isinstance(targets, list) or not targets:
         print("nothing mapped yet; run `csa move --prepare`")
@@ -6218,8 +7666,17 @@ def cmd_move(a):
     if sum(chosen) != 1:
         die("usage: csa move --prepare | N [--stage S] [--print] | --all | --status")
     ld = _convert_legacy(p)
-    work = local_path(p["work_dir"])
+    work = _move_work(p)
     if a.prepare:
+        # The writer stage of `move --all` addresses the working template through
+        # its live stable-ID manifest.  A freshly selected V2 working DOCX may not
+        # have one yet, so make Prepare migrate establish that prerequisite before
+        # extracting the old document.  This keeps the UI's prepare gate honest:
+        # a successful prepare is also a usable migration setup.
+        prepared = fw_call("prepareDocument", workspace=_ws(p), project=p)
+        if prepared.get("status") not in ("READY", "OK"):
+            print(prepared.get("message", prepared), file=sys.stderr)
+            return 2
         res = _fw_module_call("move", "move_prepare", _ws(p), str(ld), project=p)
         if res.get("status") != "OK":
             print(res.get("message", res), file=sys.stderr)
@@ -6229,10 +7686,12 @@ def cmd_move(a):
               f"{m['low_confidence']} low confidence; {res['parked']} parked, {res['figures']} figures")
         if m.get("missing_targets"):
             print(f"  missing template destinations: {', '.join(m['missing_targets'])}", file=sys.stderr)
-        print(f"  map report: {work / 'legacy' / 'map-report.md'}")
-        print(f"  overrides:  {work / 'legacy' / 'legacy-map.csv'}  (checked before the defaults)")
+        move_work = _move_work(p)
+        print(f"  map report: {move_work / 'legacy' / 'map-report.md'}")
+        print(f"  overrides:  {move_work / 'legacy' / 'legacy-map.csv'}  (checked before the defaults)")
         return 0
-    if not (work / "legacy" / "map.csv").is_file():
+    move_work = _move_work(p)
+    if not (move_work / "legacy" / "map.csv").is_file():
         die("no map yet; run `csa move --prepare`")
     if a.status:
         rows = _fw_module_call("move", "status", _ws(p), project=p)
@@ -6246,6 +7705,116 @@ def cmd_move(a):
     if a.all:
         return _move_all(p, a, ld)
     return _move_run(p, a, ld, a.target, a.stage)
+
+
+def cmd_route(a):
+    """The evidence route of one command for the active project: `v1-native`, `v2-native` or
+    `v2-compatibility-adapter`; for a V2 project the SQLite path and the store revision, and a
+    clear BLOCKED result when the store or a V2 table is missing (never a csa-work/ fallback)."""
+    p = project(a.project)
+    commands = sorted(V2_ROUTE_COMMANDS)
+    command = a.command if a.command in commands else ("unknown" if not a.command else a.command)
+    route = v2_route(p, command)
+    if getattr(a, "json", False):
+        print(json.dumps(route, indent=1, ensure_ascii=False))
+        return 0 if route.get("status") not in ("ERROR", "BLOCKED") else 2
+    print(f"{p.get('label', p['key'])}: {a.command} -> {route['route']}")
+    if route["route"].startswith("v2"):
+        print(f"  store: {route.get('store')}")
+        if route.get("revision"):
+            tables = ", ".join(f"{k}={v['rows']}" for k, v in sorted(route["revision"]["tables"].items()))
+            print(f"  revision: {tables}")
+    if route.get("note"):
+        print(f"  {route['note']}")
+    if route.get("status") == "BLOCKED":
+        print(f"  {C['r']}BLOCKED: {route.get('message')}{C['0']}")
+    return 0 if route.get("status") not in ("ERROR", "BLOCKED") else 2
+
+
+def cmd_cutover_gate(a):
+    result = project_cutover_gate(project(a.project))
+    if getattr(a, "json", False):
+        print(json.dumps(result, indent=1, ensure_ascii=False))
+    else:
+        print(f"{result['project']}: {result['status']} -> {result['route']}")
+        for name, passed in result["checks"].items():
+            print(f"  {name}: {'PASS' if passed else 'BLOCKED'}")
+        print(f"  rollback: {result['rollback']['route']} (snapshot {result['rollback']['snapshot']})")
+        print(f"  {result['message']}")
+    return 0 if result["status"] in ("READY", "READY_WITH_WARNINGS") else 2
+
+
+def cmd_retirement_gate(a):
+    sys.path.insert(0, str(FRAMEWORK))
+    from csa_docx import v2_access
+    states = []
+    for item in projects():
+        state = str(item.get("answer_route") or "").strip().lower()
+        if not state:
+            state = "v2-compatibility" if Path(item.get("work_dir", "")).name == "csa-work-v2" else "v1"
+        states.append(state)
+    p = project(a.project)
+    work = local_path(p["work_dir"])
+    acceptance = work / "acceptance"
+    audit = {}
+    try:
+        audit = json.loads((acceptance / "native-audit.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    result = v2_access.retirement_gate(states,
+                                       legacy_snapshot=acceptance / "legacy-snapshot.json",
+                                       native_audit=audit)
+    if getattr(a, "json", False):
+        print(json.dumps(result, indent=1, ensure_ascii=False))
+    else:
+        print(f"{p.get('key', '')}: {result['status']}")
+        for name, passed in result["checks"].items():
+            print(f"  {name}: {'PASS' if passed else 'BLOCKED'}")
+        print(f"  {result['message']}")
+    return 0 if result["status"] == "READY" else 2
+
+
+ACCEPTANCE_ARTIFACTS = {
+    "scope-review": ("status", "recorded_at", "reviewer", "decision", "store_revision", "exceptions"),
+    "dual-run": ("status", "recorded_at", "route", "model_profile", "contract_version",
+                 "native_package_revision", "native_database_revision", "unexplained"),
+    "draft-lane": ("status", "recorded_at", "route", "validation_result", "package_hash", "database_revision"),
+    "legacy-snapshot": ("status", "recorded_at", "source", "retention"),
+    "native-audit": ("status", "recorded_at", "route", "package_hash", "database_revision",
+                     "contract_version", "validation_result"),
+}
+
+
+def cmd_acceptance_record(a):
+    p = project(a.project)
+    source = Path(a.input).expanduser()
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"acceptance input is not valid JSON: {exc}", file=sys.stderr)
+        return 2
+    required = ACCEPTANCE_ARTIFACTS[a.kind]
+    missing = [key for key in required if key not in payload or payload[key] in (None, "")]
+    if missing:
+        print(f"acceptance {a.kind} missing required field(s): {', '.join(missing)}", file=sys.stderr)
+        return 2
+    allowed_statuses = ("PROVISIONAL", "OK", "accepted", "READY") if a.kind == "scope-review" else ("OK", "accepted", "READY")
+    if payload.get("status") not in allowed_statuses:
+        print("acceptance status must be PROVISIONAL, OK, accepted or READY" if a.kind == "scope-review" else "acceptance status must be OK, accepted or READY", file=sys.stderr)
+        return 2
+    target_dir = local_path(p["work_dir"]) / "acceptance"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{a.kind}.json"
+    if target.is_file():
+        backup = target.with_name(target.name + "." + time.strftime("%Y%m%d%H%M%S") + ".bak")
+        shutil.copy2(target, backup)
+    payload = dict(payload)
+    payload.setdefault("project", p["key"])
+    payload["artifact_kind"] = a.kind
+    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps({"status": "OK", "project": p["key"], "artifact": a.kind,
+                      "path": str(target)}, ensure_ascii=False))
+    return 0
 
 
 def main(argv=None) -> int:
@@ -6264,13 +7833,27 @@ def main(argv=None) -> int:
         s.add_argument("--cli", choices=sorted({"codex", "claude", "hermes", "evo"}         # plus any <name>_headless line in cli.yaml
                                                | {k[:-len("_headless")] for k in settings() if k.endswith("_headless")}))
         s.add_argument("--headless", action="store_true", help="run one model request and exit")
+        s.add_argument("--interactive", action="store_true", help="intake: retain the selected CLI session instead of forcing a headless worker")
         s.add_argument("--print", action="store_true", help="print the prompt instead of launching")
 
     sp("help", lambda a: print(HELP))
     sp("projects", cmd_projects)
     s = sp("use", cmd_use); s.add_argument("key")
     sp("agents", cmd_agents)
-    s = sp("scope", cmd_scope, help="one domain's entry from the section scope map"); s.add_argument("key")
+    s = sp("route", cmd_route, help="the evidence route of one command: v1-native | v2-native | v2-compatibility-adapter (with the SQLite path and store revision for V2)")
+    s.add_argument("command"); s.add_argument("--json", action="store_true")
+    s = sp("cutover-gate", cmd_cutover_gate, help="read-only V2 native cutover acceptance gate")
+    s.add_argument("--json", action="store_true")
+    s = sp("retirement-gate", cmd_retirement_gate, help="read-only V1 retirement and retention gate")
+    s.add_argument("--json", action="store_true")
+    s = sp("acceptance", cmd_acceptance_record, help="record validated project acceptance artifacts")
+    acceptance_sub = s.add_subparsers(dest="acceptance_command")
+    record = acceptance_sub.add_parser("record")
+    record.add_argument("--kind", choices=sorted(ACCEPTANCE_ARTIFACTS), required=True)
+    record.add_argument("--input", required=True, help="JSON artifact to validate and record")
+    record.set_defaults(fn=cmd_acceptance_record)
+    s = sp("scope", cmd_scope, help="one domain's entry from the section scope map or ChangeScope operation"); s.add_argument("key")
+    s.add_argument("--environment", choices=("UAT", "PRD")); s.add_argument("--template"); s.add_argument("--source"); s.add_argument("--facts"); s.add_argument("--proposal"); s.add_argument("--output"); s.add_argument("--confirm", action="store_true"); s.add_argument("--overwrite", action="store_true")
     s.add_argument("--json", action="store_true")
     s = sp("brief", cmd_brief, help="the section brief skeleton for an author run (scope map + reviewer comments)"); s.add_argument("section")
     s = sp("budget", cmd_budget, help="tokens each agent loads before it starts"); s.add_argument("verb", nargs="?")
@@ -6346,6 +7929,20 @@ def main(argv=None) -> int:
     agent_opts(s)
     s = sp("refresh-draft", cmd_refresh_draft, help="draft lane: answer again every subsection whose evidence changed")
     agent_opts(s); s.add_argument("--fresh", action="store_true")
+    s = sp("improve", cmd_improve, help="incrementally improve an existing draft answer from bounded evidence")
+    s.add_argument("section"); s.add_argument("action", nargs="?", choices=["check", "apply", "discard"], default="build")
+    s.add_argument("--proposal", help="validated proposal JSON to store and check")
+    s.add_argument("--json", action="store_true"); s.add_argument("--cli"); s.add_argument("--headless", action="store_true"); s.add_argument("--print", action="store_true", help="print the Improve prompt instead of launching")
+    s = sp("import-answers", cmd_import_answers, help="reconstruct Draft/Improve state from an answered working DOCX")
+    s.add_argument("section", nargs="?", default="")
+    s.add_argument("--dry-run", "--preview", action="store_true",
+                   help="preview sections, artifacts, ratings, warnings and blockers without writing")
+    s.add_argument("--resume", action="store_true", help="resume pending sections; completed same-hash sections are unchanged")
+    s.add_argument("--on-source-change", choices=["block", "reimport"], default="block",
+                   help="when the source DOCX changed: block or explicitly reimport")
+    s.add_argument("--force-source-change", "--force", action="store_true",
+                   help="explicitly reimport sections whose source DOCX changed")
+    s.add_argument("--json", action="store_true")
     s = sp("freeze", cmd_freeze, help="csa freeze v1: baseline copy of the DOCX and switch the project to the V1 change lane")
     s.add_argument("stage")
     s = sp("shared", cmd_shared, help="estate view: DNS and time servers shared with other projects of the estate (build | list | show SERVER)")
@@ -6359,7 +7956,7 @@ def main(argv=None) -> int:
     s = sp("model", cmd_model, help="system model store csa-work/model.sqlite (build | counts | export)")
     s.add_argument("action", nargs="?", default="counts", choices=["build", "counts", "export"])
     s.add_argument("--out", help="export: folder to write into (default csa-work/model-export); never over the sources")
-    s = sp("v2", cmd_v2, help="csa-work-v2 repository operations (export | host | report | cleanup | scope-rebuild)")
+    s = sp("v2", cmd_v2, help="csa-work-v2 repository operations (export | host | report | cleanup | scope-rebuild | classify | ownership | acceptance)")
     v2 = s.add_subparsers(dest="v2_action", required=True)
     e = v2.add_parser("export", help="write a v2 table as CSV")
     e.add_argument("--table", required=True); e.add_argument("--out", required=True)
@@ -6378,9 +7975,28 @@ def main(argv=None) -> int:
     cg = cl.add_mutually_exclusive_group()
     cg.add_argument("--apply", dest="cleanup_apply", help="apply an audited cleanup pack")
     cg.add_argument("--restore", dest="cleanup_restore", help="restore rows from a cleanup pack")
-    sr = v2.add_parser("scope-rebuild", help="rebuild application scope from the source host register")
+    sr = v2.add_parser("scope-rebuild", help="rebuild application scope from V2 ownership, flows, services and evidence")
     sr.add_argument("--application-key", required=True)
     sr.add_argument("--dry-run", action="store_true")
+    cf = v2.add_parser("classify", help="build the canonical deterministic evidence-classification layer")
+    cf.add_argument("--application-key", help="default: the project key")
+    cf.add_argument("--dry-run", action="store_true", help="report classifications without writing")
+    ac = v2.add_parser("acceptance", help="read-only V2 acceptance gate: scope, views, graph, intake, leads, provenance")
+    ac.add_argument("--application-key", help="default: the project key")
+    ow = v2.add_parser("ownership", help="list an application's owned hosts in V2, or record one (--add HOST --source-ref REF)")
+    ow.add_argument("--application-key", required=True)
+    ow.add_argument("--add", metavar="HOST", help="record that the application owns this host")
+    ow.add_argument("--source-ref", help="where the ownership comes from (an indexed source path or a V2 record)")
+    ow.add_argument("--evidence-ids", help="evidence IDs that support the ownership, comma separated")
+    ow.add_argument("--review-state", default="proposed", choices=["proposed", "accepted", "rejected"])
+    ev = v2.add_parser("evidence", help="verify or explicitly accept V2 evidence rows")
+    ev_sub = ev.add_subparsers(dest="evidence_action", required=True)
+    for action in ("verify", "accept"):
+        ep = ev_sub.add_parser(action, help=f"{action} one or more evidence IDs")
+        ep.add_argument("--id", dest="evidence_ids", action="append",
+                        help="evidence ID; repeat --id for a batch (verify defaults to all proposed rows)")
+        ep.add_argument("--actor", default="csa", help="audit actor (default: csa)")
+        ep.add_argument("--note", help="audit note")
     s = sp("topic-table", cmd_topic_table, help="role table for a subsection from the captures, rows = role groups (no model); --place writes it into the document")
     s.add_argument("section", help="number, heading or key (3.4, 'Time Synchronisation', TIME)")
     s.add_argument("--place", action="store_true", help="put it under Discovery Information, above the Aspect table")
@@ -6451,7 +8067,7 @@ def main(argv=None) -> int:
     except SystemExit:
         verbs = []
     for v in verbs:
-        if v == "apply":
+        if v in ("apply", "improve"):
             continue
         s = sp(v, cmd_agent, help=f"launch the {v} agent"); s.set_defaults(verb=v)
         s.add_argument("args", nargs="*", help="positional value and KEY=VALUE overrides"); agent_opts(s)
@@ -6480,6 +8096,10 @@ def main(argv=None) -> int:
                        help="author --cards: an advisory answer check after the sheet passes (shown in the author report)")
         s.add_argument("--no-resolve", action="store_true",
                        help="answer/author --cards: skip the pass that shows the agent matrix rows which may already answer an Unknown: line")
+        s.add_argument("--writer-mode", choices=["legacy", "simple"], default=None,
+                       help="V2 answer writer mode (default: project setting or legacy)")
+        s.add_argument("--print-packet", action="store_true",
+                       help="build and print the complete simple V2 writer packet without starting a model")
 
     argv = list(sys.argv[1:] if argv is None else argv)
     glob_project = None
@@ -6504,7 +8124,7 @@ def main(argv=None) -> int:
     if isinstance(getattr(a, "section", None), str):
         sec, label = split_section(a.section)
         if label:
-            if a.cmd in ("brief", "topic-table"):
+            if a.cmd in ("brief", "topic-table", "improve"):
                 pass                             # takes the visible number as given (3.1, 3.1.2)
             elif a.cmd in ("validate", "prepare"):
                 a.section = sec                  # document-level checks: the whole section

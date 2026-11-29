@@ -26,10 +26,15 @@ import sys
 from pathlib import Path
 
 from csa_docx import doc_spec
+from csa_docx.v2repo import subsection_contract
 
 REFERENCES = Path(__file__).resolve().parents[2] / "references"
 EXAMPLES = REFERENCES / "answer-examples"
 MAX_ROWS_PER_QUESTION = 8
+# Question evidence is no longer truncated for the normal answer lane.  The lookup
+# still needs a finite bound because it is a subprocess/API boundary; the final
+# rows are filtered and de-duplicated before they reach the card.
+QUESTION_EVIDENCE_LOOKUP_LIMIT = 10000
 # A register has one row per host or part, and each needs its own evidence row on the card to be cited. It keeps more rows,
 # and fetches a wider lookup pool, so that per-host rows are not crowded out by the first few matches.
 REGISTER_ROWS_PER_QUESTION = 48
@@ -536,7 +541,9 @@ def superseded(row: dict, latest: dict[tuple[str, str], tuple[str, list[str]]]) 
 AREA_ALIASES = [
     {"identity_and_authentication", "identity_authentication", "identity_and_access"},
     {"internet_and_smtp", "internet_access_communications"},
-    {"asset_inventory", "general_asset_inventory"},
+    # Inventory sources are sometimes classified as Infrastructure by intake
+    # and sometimes as General / Asset Inventory. They are the same card topic.
+    {"asset_inventory", "general_asset_inventory", "infrastructure"},
     {"infrastructure_dependencies", "infrastructure_and_hosting"},
     {"isolation_and_resilience", "availability_and_resilience"},
     {"vendor_access", "operations_and_support"},
@@ -567,8 +574,9 @@ def evidence_pack(node: dict, qs: list[dict], workspace: Path | None, extra_sear
     Rows recorded for this section (the matrix `section` or `csa_area` names its topic) come first, ranked by
     status and by the words they share with the question; matrix lookups add rows recorded elsewhere; index
     hits not yet in the matrix are offered as unverified candidates only when they are about the question.
-    Rejected rows are never offered. Capped per question; what is cut is listed by ID. Rows in ``skip`` (the ones
-    the analysis frame already cites, with their findings, on the same card) are not repeated, so they take no slot."""
+    Rejected rows are never offered. Normal question evidence is kept in full;
+    registers retain their explicit 48-row safety bound. Rows in ``skip`` (the ones
+    the analysis frame already cites, with their findings, on the same card) are not repeated."""
     pack: dict[str, dict] = {}
     if not workspace:
         return pack
@@ -590,13 +598,36 @@ def evidence_pack(node: dict, qs: list[dict], workspace: Path | None, extra_sear
     for q in qs:
         if q["kind"] == "comment":
             continue
-        cap = REGISTER_ROWS_PER_QUESTION if q.get("kind") == "register" else MAX_ROWS_PER_QUESTION
+        cap = REGISTER_ROWS_PER_QUESTION if q.get("kind") == "register" else None
         qwords = _words(q["text"]) | _words(node["title"])
+        register_hosts: set[str] = set()
+        if q.get("kind") == "register" and q.get("columns") and re.search(r"host", str(q["columns"][0]), re.I):
+            # A host register must be able to draw from an inventory source
+            # even when intake classified that source under Infrastructure.
+            # Keep the widening scoped to registered hosts so unrelated estate
+            # rows do not enter a generic card.
+            reg = host_register(workspace)
+            if reg:
+                register_hosts = {h.upper() for g in reg.get("groups", []) for h in g.get("hosts", [])}
+                register_hosts |= {u.get("host", "").upper() for u in reg.get("uncaptured", []) if u.get("host")}
+            qwords |= {"inventory", "host", "role", "site", "environment", "server", "workstation"}
         searched = [f"matrix rows recorded for {node['title']}"]
         scored: dict[str, tuple] = {}
         for r in own:
-            overlap = len(qwords & _words(r.get("claim", "") + " " + r.get("question", "")))
+            overlap = len(qwords & _words((r.get("claim") or "") + " " + (r.get("question") or "")))
             scored[r["evidence_id"]] = (_STATUS_RANK.get(r.get("status", ""), 5), -overlap, r)
+        if register_hosts:
+            for r in rows:
+                eid = r["evidence_id"].upper()
+                if eid in rejected or eid in skip or eid in scored:
+                    continue
+                claim = (r.get("claim") or "").upper()
+                if not any(re.search(rf"(?<![A-Z0-9]){re.escape(h)}(?![A-Z0-9])", claim) for h in register_hosts):
+                    continue
+                overlap = len(qwords & _words((r.get("claim") or "") + " " + (r.get("question") or "")))
+                source = _norm(r.get("source_title", ""))
+                inventory_boost = 6 if "inventor" in source or "hosts and roles" in _norm(r.get("question", "")) else 0
+                scored[eid] = (_STATUS_RANK.get(r.get("status", ""), 5), -(overlap + inventory_boost), r)
         queries = [node["title"] + " " + " ".join(sorted(qwords - _words(node["title"]))[:4])]
         queries += (extra_searches or {}).get(q["id"], [])
         if q.get("kind") == "register" and q.get("columns") and not re.search(r"host", str(q["columns"][0]), re.I):
@@ -608,7 +639,8 @@ def evidence_pack(node: dict, qs: list[dict], workspace: Path | None, extra_sear
             queries.append(" ".join(dict.fromkeys(first + plural)))
         for query in queries:
             searched.append(f"matrix lookup '{query.strip()}'")
-            for m in _matrix(workspace, query, limit=2 * cap):
+            lookup_limit = 2 * cap if cap is not None else QUESTION_EVIDENCE_LOOKUP_LIMIT
+            for m in _matrix(workspace, query, limit=lookup_limit):
                 if m["evidence_id"].upper() in rejected or m["evidence_id"] in scored or m["evidence_id"].upper() in skip:
                     continue
                 if m["evidence_id"].upper() not in offered:
@@ -618,12 +650,12 @@ def evidence_pack(node: dict, qs: list[dict], workspace: Path | None, extra_sear
                 scored[m["evidence_id"]] = (_STATUS_RANK.get(m.get("status", ""), 5) + 1, -int(10 * m.get("score", 0)), m)
         ranked = [v[2] for v in sorted(scored.values(), key=lambda v: (v[0], v[1]))]
         ranked.sort(key=lambda m: bool(newer_of.get(m["evidence_id"].upper())))    # newest captures first (stable)
-        kept = [_row(m) for m in ranked[:cap]]
+        kept = [_row(m) for m in (ranked[:cap] if cap is not None else ranked)]
         for k_ in kept:
             if newer_of.get(k_["id"].upper()):
                 k_["superseded_by"] = newer_of[k_["id"].upper()]
         old_ = {m["evidence_id"]: newer_of[m["evidence_id"].upper()] for m in ranked if newer_of.get(m["evidence_id"].upper())}
-        cut =[m["evidence_id"] for m in ranked[cap:]]
+        cut = [m["evidence_id"] for m in (ranked[cap:] if cap is not None else [])]
         cands = []
         for term in (terms or {}).get(q["id"], []):        # the frame's own words for this question's slots
             searched.append(f"index '{term}'")
@@ -663,6 +695,45 @@ def _current(node: dict) -> list[str]:
             out.append(f"{p.get('facet') or node['title']}: {p['text'][:400]}")
         elif p["kind"] in ("observation", "register"):
             out.append(f"{p.get('label') or p.get('facet') or node['title']}: {p.get('filled', 0)} filled row(s) of {p.get('rows', 0)}")
+    return out
+
+
+def writing_purpose(node: dict, qs: list[dict]) -> str:
+    """The plain-language purpose the V2 writer must fulfil.
+
+    The document question remains authoritative for routing and validation. This
+    sentence stops a narrow coverage or register question becoming the whole
+    purpose of a subsection.
+    """
+    key = str(node.get("key") or "")
+    if key == "GROUP_POLICY_OBSERVATIONS":
+        return ("Describe the current Group Policy observations across the sampled roles, "
+                "including common policies, role-specific differences and coverage limits. "
+                "Preserve useful existing observations and tables.")
+    kinds = {str(q.get("kind")) for q in qs if q.get("kind") != "comment"}
+    title = str(node.get("title") or "the subsection")
+    if "requirement" in kinds:
+        return f"Assess the current state of {title} against each requested requirement, using the evidence and stating what is unknown."
+    if "register" in kinds:
+        return f"Build the {title} register from the evidence, retaining supported existing rows and stating gaps where the evidence is incomplete."
+    if "findings" in kinds:
+        return f"Describe the material current-state findings for {title}, including differences, limitations and unresolved points."
+    return f"Describe the current state of {title} using the evidence, preserving supported existing content and stating gaps where needed."
+
+
+def current_content(node: dict) -> list[dict]:
+    """Full existing prose available on the subsection node for a V2 rewrite."""
+    out = []
+    for p in node.get("parts", []):
+        kind = p.get("kind")
+        if kind == "requirement":
+            for r in p.get("requirements", []):
+                out.append({"kind": "requirement", "id": r.get("id"),
+                            "current_state": r.get("current_state", ""),
+                            "rating": r.get("rating", "")})
+        elif kind in ("narrative", "note", "text") and p.get("text"):
+            out.append({"kind": kind, "label": p.get("facet") or p.get("label") or node.get("title"),
+                        "text": p.get("text")})
     return out
 
 
@@ -901,9 +972,6 @@ def _established(node: dict, qs: list[dict], pack: dict, workspace: Path | None)
     return out
 
 
-_HOSTNAME = re.compile(r"\b[A-Z]{3}PRD[A-Z]{3}\d{3}\b")
-
-
 def host_register(workspace: Path | None) -> dict | None:
     """Captured in-scope hosts grouped by role, plus named-but-not-captured hosts of the system.
 
@@ -912,17 +980,61 @@ def host_register(workspace: Path | None) -> dict | None:
     if not workspace:
         return None
     import csv
+    # V2's authoritative host and ownership records live in SQLite. The old
+    # CSV register may still exist beside a V2 project, but it is a legacy
+    # capture view and can omit owned inventory hosts and workstations.
+    try:
+        import os
+        import sqlite3
+        from csa_docx import v2_access
+        db = v2_access.active_db(Path(workspace))
+    except (ImportError, OSError, sqlite3.Error):
+        db = None
+    if db is not None:
+        app_key = os.environ.get("CSA_PROJECT", "").strip()
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as con:
+            if not app_key:
+                keys = [r[0] for r in con.execute(
+                    "SELECT DISTINCT application_key FROM application_scope WHERE membership='owned' "
+                    "AND active=1 AND review_state!='rejected' ORDER BY application_key")]
+                app_key = keys[0] if len(keys) == 1 else ""
+            if not app_key:
+                return None
+            rows = con.execute(
+                "SELECT h.name, COALESCE(h.role, ''), COALESCE(h.site, '') "
+                "FROM host h JOIN application_scope s ON s.host_name=h.name "
+                "WHERE s.application_key=? AND s.membership='owned' AND s.active=1 "
+                "AND s.review_state!='rejected' AND h.status!='retired' "
+                "ORDER BY h.site, h.name", (app_key,)).fetchall()
+        groups: dict[str, dict] = {}
+        for host, role_value, site_value in rows:
+            role = (role_value or "").strip() or "role not recorded"
+            group = groups.setdefault(role.casefold(), {"role": role, "hosts": [], "sites": []})
+            group["hosts"].append(host)
+            site = (site_value or "").strip()
+            if site and site not in group["sites"]:
+                group["sites"].append(site)
+        gl = sorted(groups.values(), key=lambda g: (-len(g["hosts"]), g["role"]))
+        return {"application": app_key, "groups": gl,
+                "total": sum(len(g["hosts"]) for g in gl), "uncaptured": [], "unnamed": [],
+                "zone_conflicts": []}
     d = Path(workspace) / "csa-work" / "hosts"
     hf = d / "hosts.csv"
     if not hf.is_file():
         return None
     rows = _file_rows(d.parent, "hosts/hosts.csv")
+    # Host names are project data, not a framework naming convention. Build
+    # the matcher from the register itself for legacy projects.
+    known_hosts = sorted({str(r.get("host") or "").strip() for r in rows if r.get("host")},
+                         key=len, reverse=True)
+    host_rx = (re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(h) for h in known_hosts)
+                          + r")(?![A-Za-z0-9_-])", re.I) if known_hosts else None)
     fill: dict[str, str] = {}
     rf = d / "roles.csv"
     if rf.is_file():
         for r in csv.DictReader(rf.open(encoding="utf-8")):
             if r.get("kind") in ("process", "service") and r.get("role"):
-                for h in _HOSTNAME.findall(r.get("basis") or ""):
+                for h in (host_rx.findall(r.get("basis") or "") if host_rx else []):
                     fill.setdefault(h, r["role"])
     groups: dict[str, dict] = {}
     uncaptured = []
@@ -1638,6 +1750,36 @@ def requirement_tokens(card: dict) -> dict[str, int]:
     return {q["id"]: v["tokens"] for q in card.get("questions", []) if (v := requirement_view(card, q["id"]))}
 
 
+def subsection_contract_dict(node: dict, qs: list[dict], spec: dict) -> dict:
+    """The versioned V2 subsection evidence contract for this node.
+
+    Every requested block receives an explicit contract (the specialised
+    contract for its key, when one is defined) or the documented fallback.
+    The contract carries the retrieval requirements — what must be answered,
+    what evidence is allowed, the application view and scope, the graph
+    relationship kinds and the citation and context bounds — without any
+    project facts and without any inferred host identities. It never widens
+    the application scope implicitly and is serialisable and deterministic,
+    so it can be embedded in a card, diffed and replayed in tests.
+
+    Legacy cards remain readable: the contract is an addition to the card
+    dict; nothing here mutates the existing question, evidence or frame
+    structures that legacy readers rely on.
+    """
+    from csa_docx.v2repo import subsection_contract as _sc
+    key = node.get("key", "")
+    question = ""
+    if qs:
+        question = qs[0].get("text", "")
+    specialised = _sc.specialisation_for(key)
+    options: dict = {"specialised": specialised is not None}
+    if specialised is not None:
+        options["specialised_body"] = specialised
+    contract = _sc.build(key, question, **options)
+    contract["obligations_version"] = contract["contract_version"]
+    return contract
+
+
 def card(node: dict, spec: dict, workspace: Path | None = None, evidence: bool = True,
          extra_searches: dict | None = None, exclude: tuple[str, ...] = ()) -> dict:
     qs = questions(node, spec)
@@ -1657,13 +1799,16 @@ def card(node: dict, spec: dict, workspace: Path | None = None, evidence: bool =
                            and any(k.strip().lower() == "discovery information"
                                    for k in (node.get("facets") or {})))
     fr = None                    # the analysis frame: built first, so each requirement question can list what it owes
-    if evidence and workspace:   # and the evidence pack does not repeat the rows the frame already cites
+    if evidence and workspace:
         from csa_docx import topic_frames
         fr = topic_frames.build(Path(workspace), node["title"], node.get("key", ""), questions=qs)
         if fr.get("status") != "OK":
             fr = None
     on_frame = frozenset(i.upper() for i in topic_frames.all_ids(fr)) if fr else frozenset()
-    pack = evidence_pack(node, qs, workspace, extra_searches, exclude, skip=on_frame,
+    # Keep the frame's source rows in the evidence pack as well as its analysis
+    # findings.  The model can now inspect the underlying claims instead of
+    # relying only on the frame's compressed summary.
+    pack = evidence_pack(node, qs, workspace, extra_searches, exclude, skip=frozenset(),
                          terms=frame_terms(node, qs) if fr else None) if evidence else {}
     established = _established(node, qs, pack, workspace) if pack else {}
     if pack:
@@ -1887,6 +2032,13 @@ def card(node: dict, spec: dict, workspace: Path | None = None, evidence: bool =
                       "real system. Never copy a line from it: the answer check rejects one (EXAMPLE_COPIED).", "", ex,
                       "", f"(end of example answer ({k}))"]
     text = "\n".join(lines) + "\n"
+    from csa_docx import answer_obligations
+    obligations = answer_obligations.build({"questions": qs, "evidence": pack or {}, "keep": [
+        {k: x[k] for k in ("question", "fact", "evidence_ids", "capture_ids")} for x in keep],
+        "frame": frame, "ratings": spec.get("ratings") or doc_spec.DEFAULT_RATINGS,
+        "requirement_stories": requirement_stories})
+    sub_contract = subsection_contract_dict(node, qs, spec)
+    purpose = writing_purpose(node, qs)
     return {"status": "OK", "key": node["key"], "number": node["number"], "title": node["title"], "text": text,
             "system_name": sysname,
             "questions": qs, "evidence": pack, "established": established, "background_ids": bg_ids,
@@ -1896,7 +2048,10 @@ def card(node: dict, spec: dict, workspace: Path | None = None, evidence: bool =
             "role_table": rtable, "role_tables": rtables or [], "frame": frame, "disagree": disagree, "acronyms": acronyms,
             "parts": {k: v for k, v in pview.items() if k != "lines"} if pview else None,
             "practice": practice_view, "requirement_stories": requirement_stories,
-            "drawbridge_functions": {k: v for k, v in db_functions.items() if v}}
+            "drawbridge_functions": {k: v for k, v in db_functions.items() if v},
+            "obligations": obligations, "subsection_contract": sub_contract,
+            "writing_purpose": purpose, "current_content": current_content(node),
+            "current_tables": rtables or []}
 
 
 def main(argv: list[str] | None = None) -> int:
